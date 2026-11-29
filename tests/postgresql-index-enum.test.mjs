@@ -45,7 +45,9 @@ test('E2 preserves physical DDL, existing option validation and unique constrain
   const unique=definition('unique',{_index:{_enum:['active'],_unique:true}}),f=await fixture(t,[unique]),p=f.make();await p.init();
   await p.add({name:'one',status:'outside'});await assert.rejects(()=>p.add({name:'two',status:'outside'}));
   assert.equal(await p.count({status:'outside'}),1);
-  assert.equal(MIGRATION_CHECKSUMS.length,4);
+  assert.equal(MIGRATION_CHECKSUMS.length,5);
+  // Approved v4 appends metadata; accepted v1-v3 checksums remain exact.
+  assert.deepEqual(MIGRATION_CHECKSUMS.slice(0,4),["", "5ecaeceef0b23bac3590f12e1a45461f54f642f0411ded1ec21338db74c0c4c8", "ec3268246efaaaad97b068a806552335bc24e23a21c0c42bb7a2cb9645e6b715", "850a3a958c77eceaf0511d93fb4530faf08fe6c1d4f235c1f1d033db50cc6a7d"]);
 });
 
 test('E2 metadata does not weaken atomic guards or ordinary field enum rollback',async t=>{
