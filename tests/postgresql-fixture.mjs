@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -20,12 +20,24 @@ export const isPGError = suffix => e => e?._code === 'E_ENTITY_POSTGRESQL_' + su
 export async function fixture(t, definitions = [simpleDefinition()], options = {}) {
   const cluster = process.env.XPELL_PG_TEST_CLUSTER, port = Number(process.env.XPELL_PG_TEST_PORT);
   const p3 = cluster?.includes('issue-75-');
-  if (p3) {
+  const p4 = cluster?.includes('issue-76-');
+  if (p3 || p4) {
     const marker = JSON.parse(fs.readFileSync(path.join(path.dirname(cluster), 'fixture-identity.json'), 'utf8'));
     assert.equal(marker.cluster, fs.realpathSync(cluster)); assert.equal(marker.port, port);
     assert.equal(marker.version, 'postgres (PostgreSQL) 17.12');
+    if (p4) {
+      assert.equal(marker._purpose, 'issue76-postgresql-qualification');
+      assert.equal(marker._version, 1);
+      assert.equal(marker.socket, process.env.XPELL_PG_TEST_SOCKET);
+      assert.equal(marker.binary, fs.realpathSync(process.env.XPELL_PG_TEST_BIN));
+      assert.equal(marker.binary_sha256, createHash('sha256').update(fs.readFileSync(path.join(marker.binary, 'postgres'))).digest('hex'));
+      const pid = fs.readFileSync(path.join(cluster, 'postmaster.pid'), 'utf8').split('\n');
+      assert.equal(Number(pid[0]), marker.pid);
+      assert.equal(fs.realpathSync(pid[1]), fs.realpathSync(cluster));
+      assert.equal(Number(pid[3]), port);
+    }
   }
-  assert.ok((cluster?.includes('issue-73-') || cluster?.includes('issue-74-') || p3) && Number.isInteger(port) && port > 1024, 'Explicit isolated Issue73/74/75 cluster/port required; PostgreSQL lane cannot silently skip');
+  assert.ok((cluster?.includes('issue-73-') || cluster?.includes('issue-74-') || p3 || p4) && Number.isInteger(port) && port > 1024, 'Explicit isolated Issue73/74/75/76 cluster/port required; PostgreSQL lane cannot silently skip');
   const admin = new Client({ host: process.env.XPELL_PG_TEST_SOCKET ?? '/private/tmp', port, user: os.userInfo().username,
     password: 'unused-synthetic-unix-auth', database: 'postgres', ssl: false, connectionTimeoutMillis: 5000, query_timeout: 10000 });
   await admin.connect();

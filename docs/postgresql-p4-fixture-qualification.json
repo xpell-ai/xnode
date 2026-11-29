@@ -1,0 +1,23 @@
+{
+  "source_commit": "4471e4aaa3b6ed5a5279eab04379bbe18d39bb8a",
+  "command": [
+    "/Users/yehuditsofayov/Documents/ChatGPT/general/issue-74-planning-20261126.UITdhQ/runtime/node-v22.23.1-darwin-x64/bin/node",
+    "--test",
+    "tests/postgresql-fixture-identity.test.mjs"
+  ],
+  "exit": 0,
+  "sha256": "af56de4d5c54c72649fff6447fb464afeb18bee74d73f3dbdc2bbf02aa74d7a0",
+  "issue": "AimeVerse/aime-operations#76",
+  "status": "Review Candidate \u2014 Not Approved",
+  "accepted_base": "894addd41b30926c75789740c14f682b8bc0f473",
+  "pass_count": 2,
+  "fail_count": 0,
+  "skip_count": 0,
+  "fixture_binary_sha256": "4a0a8859d2548fe3887deaae3cc5cd9b140c207d52d1507fef100c84e95a2981",
+  "fixture_version": "postgres (PostgreSQL) 17.12",
+  "fixture_marker_sha256": "ef1ec450dced8ab8c37d0a98e8d85b0fbab304055b84931a239dc8f1c88087e4",
+  "test_sha256": "00c6155512465417225e28a92b55687bcfbadc7d76dc6530f0977f393dda3225",
+  "helper_sha256": "f2cb2fa1ecd910f4fd743c6d2b67f7dec83cb9dcb043bd693c93b1464b859381",
+  "runtime_archive_sha256": "7a9b6d5a492859702a04c8ac254b3facb4cbe135e413258fa2acaebc6c0922fe",
+  "production_source_changed": false
+}
