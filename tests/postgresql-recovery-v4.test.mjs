@@ -140,3 +140,10 @@ test('v4 real process death around selection and target COMMIT keeps zero-or-one
   assert.equal((await actor(t,a,s)).ok,true);
  });
 });
+
+test('v4 uncertain migration stays uncertain when the old ownership session is also lost after COMMIT',async t=>{
+ const f=await ownerFixture(t),pause=await f.owner.quiesce(),input={...f.maintenance,_from_version:3,_to_version:4,_owner_role:f.leaseRole,_owner:f.owner,_pause:pause,_authorize_recovery_migration:true};
+ const original=Client.prototype.query;let armed=false,lost=false;Client.prototype.query=async function(...a){if(this.connectionParameters.database===f.db&&String(a[0]).includes('SET schema_version=4'))armed=true;const r=await original.apply(this,a);if(armed&&!lost&&this.connectionParameters.database===f.db&&a[0]==='COMMIT'){lost=true;await f.owner.close();throw Error('SYNTHETIC_COMMIT_AND_OWNER_REPLY_LOST');}return r;};
+ try{await assert.rejects(()=>migratePostgreSQLStore(input),e=>e._code==='E_ENTITY_POSTGRESQL_WRITE_UNCERTAIN');}finally{Client.prototype.query=original;}
+ assert.equal(lost,true);assert.equal((await (await f.client('owner')).query('SELECT schema_version FROM xpell73.ep_store')).rows[0].schema_version,4);
+});

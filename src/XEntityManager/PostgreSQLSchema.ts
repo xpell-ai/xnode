@@ -357,6 +357,7 @@ async function migrateRecoveryStore(options: PostgreSQLMaintenanceOptions & Reco
     const c=options._connection;
     if(options._authorize_recovery_migration!==true || c._expected_schema_version!==3)throw pgError("INITIALIZATION_AUTHORITY");
     safeIdentifier(options._owner_role);
+    const sourceState=options._owner&&options._pause?assertPostgreSQLPause(options._pause,options._owner,c):undefined;
     let committed=false;
     try {
         const result=await maintenance(options,async client=>{
@@ -399,7 +400,9 @@ async function migrateRecoveryStore(options: PostgreSQLMaintenanceOptions & Reco
         });
         committed=true;return result;
     } catch(error:any) {if(error?._code==="E_ENTITY_POSTGRESQL_WRITE_UNCERTAIN")committed=true;throw error;}
-    finally {if(committed&&options._owner&&options._pause)assertPostgreSQLPause(options._pause,options._owner).revoke();}
+    // Ownership may itself be lost after COMMIT. Cleanup must never replace an
+    // uncertain migration result with a new pause/assertion failure.
+    finally {if(committed)sourceState?.revoke();}
 }
 
 /** Metadata verification role: no business reads, selection or write authority. */
