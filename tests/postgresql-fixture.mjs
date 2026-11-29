@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
+import fs from 'node:fs';
+import path from 'node:path';
 import { Client } from 'pg';
 import { createPostgreSQLRuntime } from '../dist/XEntityManager/PostgreSQLRuntime.js';
 import { initializePostgreSQLStore, postgresqlInventory } from '../dist/XEntityManager/PostgreSQLSchema.js';
@@ -17,7 +19,13 @@ export const isPGError = suffix => e => e?._code === 'E_ENTITY_POSTGRESQL_' + su
 /** Refuses an unmarked/wrong cluster before creating or dropping any database. */
 export async function fixture(t, definitions = [simpleDefinition()], options = {}) {
   const cluster = process.env.XPELL_PG_TEST_CLUSTER, port = Number(process.env.XPELL_PG_TEST_PORT);
-  assert.ok((cluster?.includes('issue-73-') || cluster?.includes('issue-74-')) && Number.isInteger(port) && port > 1024, 'Explicit isolated Issue73/74 cluster/port required; PostgreSQL lane cannot silently skip');
+  const p3 = cluster?.includes('issue-75-');
+  if (p3) {
+    const marker = JSON.parse(fs.readFileSync(path.join(path.dirname(cluster), 'fixture-identity.json'), 'utf8'));
+    assert.equal(marker.cluster, fs.realpathSync(cluster)); assert.equal(marker.port, port);
+    assert.equal(marker.version, 'postgres (PostgreSQL) 17.12');
+  }
+  assert.ok((cluster?.includes('issue-73-') || cluster?.includes('issue-74-') || p3) && Number.isInteger(port) && port > 1024, 'Explicit isolated Issue73/74/75 cluster/port required; PostgreSQL lane cannot silently skip');
   const admin = new Client({ host: process.env.XPELL_PG_TEST_SOCKET ?? '/private/tmp', port, user: os.userInfo().username,
     password: 'unused-synthetic-unix-auth', database: 'postgres', ssl: false, connectionTimeoutMillis: 5000, query_timeout: 10000 });
   await admin.connect();
@@ -25,20 +33,30 @@ export async function fixture(t, definitions = [simpleDefinition()], options = {
   if (actual.path !== cluster || actual.version !== '170012') { await admin.end(); assert.fail('Refusing non-qualified disposable PostgreSQL cluster'); }
   const suffix = randomUUID().replaceAll('-', '').slice(0, 16), db = 'ep73_' + suffix, owner = 'ep73_m_' + suffix, role = 'ep73_r_' + suffix;
   const password = randomUUID().replaceAll('-', ''), ownerEnv = 'XPELL_PG73_M_' + suffix.toUpperCase(), runtimeEnv = 'XPELL_PG73_R_' + suffix.toUpperCase();
+  const verificationRole=options.nativeVerificationRole?'ep75_v_'+suffix:undefined, verificationEnv=verificationRole?'XPELL_PG75_V_'+suffix.toUpperCase():undefined;
+  const backupRole=options.nativeBackupRole?'ep75_b_'+suffix:undefined, backupEnv=backupRole?'XPELL_PG75_B_'+suffix.toUpperCase():undefined;
+  const leaseRole = options.nativeOwnerRole ? 'ep75_o_' + suffix : undefined, leaseEnv = leaseRole ? 'XPELL_PG75_O_' + suffix.toUpperCase() : undefined;
   assert.equal(process.env[ownerEnv], undefined); assert.equal(process.env[runtimeEnv], undefined);
   const runtimes = new Set(), clients = new Set(); let created = false;
   t.after(async () => {
     await Promise.allSettled([...runtimes].map(r => r.close()));
     await Promise.allSettled([...clients].map(c => c.end()));
     if (created) await admin.query(`DROP DATABASE "${db}" WITH (FORCE)`);
-    for (const name of [role, owner]) await admin.query(`DROP ROLE IF EXISTS "${name}"`);
+    for (const name of [role, ...(leaseRole ? [leaseRole] : []), ...(backupRole ? [backupRole] : []), ...(verificationRole ? [verificationRole] : []), owner]) await admin.query(`DROP ROLE IF EXISTS "${name}"`);
     await admin.end(); delete process.env[ownerEnv]; delete process.env[runtimeEnv];
+    if (leaseEnv) delete process.env[leaseEnv]; if(backupEnv)delete process.env[backupEnv];if(verificationEnv)delete process.env[verificationEnv];
   });
   await admin.query(`CREATE ROLE "${owner}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${password}'`);
   await admin.query(`CREATE ROLE "${role}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${password}'`);
+  if (leaseRole) await admin.query(`CREATE ROLE "${leaseRole}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${password}'`);
+  if(backupRole)await admin.query(`CREATE ROLE "${backupRole}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${password}'`);
+  if(verificationRole)await admin.query(`CREATE ROLE "${verificationRole}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${password}'`);
   await admin.query(`CREATE DATABASE "${db}" OWNER "${owner}" TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C'`); created = true;
   process.env[ownerEnv] = `postgresql://${owner}:${password}@127.0.0.1:${port}/${db}`;
   process.env[runtimeEnv] = `postgresql://${role}:${password}@127.0.0.1:${port}/${db}`;
+  if (leaseEnv) { assert.equal(process.env[leaseEnv], undefined); process.env[leaseEnv] = `postgresql://${leaseRole}:${password}@127.0.0.1:${port}/${db}`; }
+  if(backupEnv)process.env[backupEnv]=`postgresql://${backupRole}:${password}@127.0.0.1:${port}/${db}`;
+  if(verificationEnv)process.env[verificationEnv]=`postgresql://${verificationRole}:${password}@127.0.0.1:${port}/${db}`;
   const entities = definitions.map((d, i) => ({ _definition: d, _physical_identity: scopeIdentity(d, options.entityScopes?.[i] ?? options.scope) }));
   const inventory = postgresqlInventory(entities);
   const connection = { _connection_string_env: runtimeEnv, _database: db, _schema: 'xpell73', _expected_store_id: randomUUID(),
@@ -58,6 +76,6 @@ export async function fixture(t, definitions = [simpleDefinition()], options = {
     const c = new Client({ connectionString: process.env[kind === 'owner' ? ownerEnv : runtimeEnv], ssl: false, connectionTimeoutMillis: 5000, query_timeout: 10000 });
     c.on('error', () => {}); await c.connect(); clients.add(c); return c;
   }
-  return { admin, db, role, owner, password, ownerEnv, runtimeEnv, entities, inventory, connection, maintenance, runtimeOptions,
+  return { admin, db, role, owner, password, ownerEnv, runtimeEnv, leaseRole, leaseEnv, backupRole, backupEnv, verificationRole, verificationEnv, entities, inventory, connection, maintenance, runtimeOptions,
     runtime, handle, context, make, client, definitions };
 }

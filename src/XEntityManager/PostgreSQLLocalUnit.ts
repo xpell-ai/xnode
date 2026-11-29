@@ -11,7 +11,7 @@ import { verifyEntitySchema, verifyPostgreSQLFence } from "./PostgreSQLSchema.js
 /** Provider-internal fixed storage protocol, not an application transaction API. */
 export type PostgreSQLUnitEntity = { _layout: PGLayout; _namespace: (name: string) => string };
 /** Already trusted transaction-side frame; production issuance belongs to P3. */
-export type PostgreSQLUnitFence = { _store_id: string; _owner_id: string; _epoch: string; _revoked: boolean };
+export type PostgreSQLUnitFence = { _store_id: string; _owner_id: string; _epoch: string; _revoked: boolean; _incarnation?: string; _read_only?: boolean };
 export type PreparedPostgreSQLUnit = { _unit: EntityLocalUnit; _values: (Record<string, any> | undefined)[] };
 
 export async function preparePostgreSQLUnit(entities: ReadonlyMap<string, PostgreSQLUnitEntity>, raw: EntityLocalUnit, o: LocalUnitExecution): Promise<PreparedPostgreSQLUnit> {
@@ -76,10 +76,10 @@ export async function executePostgreSQLUnit(client: PoolClient, entities: Readon
     const actual = (await client.query(`SELECT store_id,schema_version,inventory_sha256 FROM ${first._namespace("ep_store")} WHERE singleton=TRUE`)).rows;
     if (actual.length !== 1 || actual[0].store_id !== store._id || actual[0].schema_version !== store._schema_version ||
         actual[0].inventory_sha256 !== store._inventory_sha256) throw localUnitError("E_ENTITY_LOCAL_UNIT_STORAGE");
-    const ownership = store._schema_version === 3
+    const ownership = store._schema_version >= 3
         ? await verifyPostgreSQLFence(client, first._namespace, store._id, fence)
         : { _mode: "unfenced" as const };
-    if (fence && store._schema_version !== 3) throw localUnitError("E_ENTITY_LOCAL_UNIT_FENCED");
+    if (fence && store._schema_version < 3) throw localUnitError("E_ENTITY_LOCAL_UNIT_FENCED");
     for (const e of entities.values()) await verifyEntitySchema(client, e._namespace, e._layout);
     const policy = (await client.query("SELECT current_setting('transaction_isolation') AS isolation,current_setting('synchronous_commit') AS synchronous,current_setting('fsync') AS fsync,current_setting('full_page_writes') AS pages")).rows[0];
     if (policy.isolation !== "serializable" || policy.synchronous !== "on" || policy.fsync !== "on" || policy.pages !== "on") throw localUnitError("E_ENTITY_LOCAL_UNIT_DURABILITY");
@@ -93,7 +93,7 @@ export async function executePostgreSQLUnit(client: PoolClient, entities: Readon
         // Accepted append-only roles deliberately have SELECT/INSERT but no UPDATE.
         // Those records cannot change under qualified writers; SSI covers absence.
         // Mutable targets/guards take row locks in the same deterministic order.
-        const result = (await client.query(`SELECT _row_key,_json FROM ${e._namespace(e._layout._table)}${where._sql}${e._layout._append_only ? "" : " FOR UPDATE"}`, where._values)).rows;
+        const result = (await client.query(`SELECT _row_key,_json FROM ${e._namespace(e._layout._table)}${where._sql}${e._layout._append_only || fence?._read_only ? "" : " FOR UPDATE"}`, where._values)).rows;
         if (result.length > 1) throw localUnitError("E_ENTITY_LOCAL_UNIT_CONFLICT");
         rows[i] = result.length ? { _row_key: result[0]._row_key, _record: JSON.parse(result[0]._json) } : { _record: null };
         if (rows[i]._record !== null && rows[i]._record._id !== op._id) throw localUnitError("E_ENTITY_LOCAL_UNIT_SCHEMA");

@@ -27,6 +27,7 @@ import { SQLiteEntityProvider } from "./SQLiteEntityProvider.js";
 import { PostgreSQLEntityProvider } from "./PostgreSQLEntityProvider.js";
 import { pgError } from "./PostgreSQLValues.js";
 import { getPostgreSQLRuntime } from "./PostgreSQLRuntime.js";
+import type { PostgreSQLOwnerOptions } from "./PostgreSQLOwnership.js";
 import { aliasHistoricalOwner } from "./EntityHistoricalOwner.js";
 import { openEntityHistoricalImport, type EntityHistoricalImportBinding, type BoundEntityHistoricalImport } from "./EntityHistoricalImport.js";
 import { localUnitError, localUnitHash, localUnitCanonical, freezeLocalUnitData, resolveLocalUnitDurability, resolveLocalUnitCapacity, resolveLocalUnitHashPolicy, validateLocalUnit,
@@ -229,6 +230,25 @@ export class XEntityManager extends XModule {
     private readonly _provider_runtime_context: EntityProviderRuntimeContext;
     private readonly _historical_imports = new Map<string, BoundEntityHistoricalImport>();
 
+    /** Host bootstrap only; never an underscore operation or raw-client capability. */
+    async acquirePostgreSQLStoreOwner(options: PostgreSQLOwnerOptions) {
+        if (!options || ["_app_id","_connection","_entities","_env","_owner_connection_string_env"].some(k=>!Object.hasOwn(options,k)) ||
+            Object.keys(options).some(k=>!["_app_id","_connection","_entities","_env","_owner_connection_string_env","_restore_verification_only","_restore_source"].includes(k)) ||
+            options._restore_verification_only!==undefined&&options._restore_verification_only!==true) throw pgError("CONFIG");
+        await this.assertPostgreSQLReady();
+        const identities: EntityPhysicalIdentity[] = [], seen = new Set<string>();
+        for (const policy of options._entities) {
+            const entry = this.getStoredEntity({ _app_id: options._app_id, _env: options._env, _entity: policy._entity });
+            const identity = entry._physical_identity;
+            if (!(entry._provider instanceof PostgreSQLEntityProvider) || identity._storage_scope !== "app" ||
+                identity._logical_entity_id !== policy._entity || entry._app_id !== options._app_id || entry._env !== options._env ||
+                seen.has(identity._physical_identity)) throw pgError("PLACEMENT");
+            seen.add(identity._physical_identity); identities.push(identity);
+            await entry._provider.init();
+        }
+        return getPostgreSQLRuntime(this._provider_runtime_context._postgresql).acquireStoreOwner(options, identities);
+    }
+
     async bindHistoricalImport(options: EntityHistoricalImportBinding): Promise<BoundEntityHistoricalImport> {
         const handle = await openEntityHistoricalImport(options), key = randomUUID();
         this._historical_imports.set(key, handle);
@@ -291,7 +311,8 @@ export class XEntityManager extends XModule {
             }
         };
         const execution: LocalUnitExecution = { _clock: binding._clock ?? Date.now, _hash_policy: hash?._policy,
-            _limits: capacity._limits, _revalidate: revalidate, _strict_final_checks: !!durability, _owner_context: binding._owner_context };
+            _limits: capacity._limits, _revalidate: revalidate, _strict_final_checks: !!durability, _owner_context: binding._owner_context,
+            _write_entities: [...entries].filter(([, e]) => e._write).map(([, e]) => e._stored._physical_identity._logical_entity_id) };
         // Verify the real writer's storage profile at readiness, before allowing work.
         const store = await backend.verify(execution);
         revalidate();
@@ -303,7 +324,7 @@ export class XEntityManager extends XModule {
                 .sort((a, b) => a._entity < b._entity ? -1 : a._entity > b._entity ? 1 : 0)),
             _capacity: capacity, _hash_policy: hash?._policy ?? null, _semantics: "serializable-exact-record-v1",
             _durability_profile: backend._backend === "sqlite" ? "sqlite-wal-full-v1" : "postgresql-local-durable-v1",
-            _ownership: { _mode: "unfenced" }
+            _ownership: backend.ownership(execution)
         }) : undefined;
         const key = randomUUID();
         this._local_units.set(key, { _binding: binding, _capacity: capacity, _hash: hash, _backend: backend, _durability: descriptor,

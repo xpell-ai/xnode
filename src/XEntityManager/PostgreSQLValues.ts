@@ -50,7 +50,10 @@ export function layoutFor(definition: any, identity: string): PGLayout {
         const f = schema[name], type = String(f?._type ?? "").toLowerCase();
         if (["_required", "_immutable"].some(key => f?.[key] !== undefined && typeof f[key] !== "boolean")
             || f?._index != null && typeof f._index !== "boolean" && (typeof f._index !== "object" || Array.isArray(f._index))
-            || f?._index && typeof f._index === "object" && (Object.keys(f._index).some(key => !["_unique", "_primary"].includes(key))
+            // Owner-approved E2 compatibility: nested _enum is legacy index
+            // metadata, exactly as SQLite treats it. Only field._enum enforces
+            // a value domain; never lift or merge the nested annotation.
+            || f?._index && typeof f._index === "object" && (Object.keys(f._index).some(key => !["_unique", "_primary", "_enum"].includes(key))
                 || ["_unique", "_primary"].some(key => f._index[key] !== undefined && typeof f._index[key] !== "boolean"))
             || name === "_id" && !["string", "objectid"].includes(type)) throw pgError("SCHEMA_UNSUPPORTED");
         const sql = ["string", "objectid", "hash", "date"].includes(type) ? "BYTEA"

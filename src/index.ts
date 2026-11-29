@@ -107,8 +107,14 @@ export {
 } from "./XServer/XWebServer.js";
 export { XNode, type XNodeOptions } from "./XServer/XNode.js";
 export { createPostgreSQLRuntime } from "./XEntityManager/PostgreSQLRuntime.js";
+export type { PostgreSQLOwnerOptions, PostgreSQLOwnerPolicy, PostgreSQLStoreOwner, PostgreSQLWritePause } from "./XEntityManager/PostgreSQLOwnership.js";
+export { assertPostgreSQLStoreOwner } from "./XEntityManager/PostgreSQLOwnership.js";
+export { inspectPostgreSQLStore, dumpPostgreSQLStore, restorePostgreSQLStore } from "./XEntityManager/PostgreSQLNativeBackup.js";
+export type { PostgreSQLNativeSnapshot, PostgreSQLNativeTool, PostgreSQLPausedStore } from "./XEntityManager/PostgreSQLNativeBackup.js";
+export { inspectPostgreSQLSource, retirePostgreSQLSource, verifyPostgreSQLSourceRetirement, assertPostgreSQLSourceRetired, selectPostgreSQLRestoreTarget, verifyPostgreSQLTargetAdmission } from "./XEntityManager/PostgreSQLSourceRetirement.js";
+export type { PostgreSQLSourceAnchor, PostgreSQLRetirementProof, PostgreSQLSourceAuthority, PostgreSQLRestoreOrigin, PostgreSQLTargetAdmission } from "./XEntityManager/PostgreSQLSourceRetirement.js";
 export type { PostgreSQLRuntimeOptions, PostgreSQLRuntimeHandle, PostgreSQLConnectionOptions, PostgreSQLPlacement } from "./XEntityManager/PostgreSQLRuntime.js";
-export { initializePostgreSQLStore, migratePostgreSQLStore, postgresqlInventory } from "./XEntityManager/PostgreSQLSchema.js";
+export { initializePostgreSQLStore, migratePostgreSQLStore, postgresqlInventory, provisionPostgreSQLOwnerRole, provisionPostgreSQLBackupRole, provisionPostgreSQLRestoredRoles, provisionPostgreSQLVerificationRole, admitPostgreSQLRestoredTarget } from "./XEntityManager/PostgreSQLSchema.js";
 export type { PostgreSQLStoreEntity, PostgreSQLMaintenanceOptions } from "./XEntityManager/PostgreSQLSchema.js";
 export { resolve_entity_scope_identity } from "./XEntityManager/EntityScope.js";
 export type { EntityPhysicalIdentity, EntityStorageScope } from "./XEntityManager/EntityProvider.js";

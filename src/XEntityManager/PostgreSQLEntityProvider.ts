@@ -10,6 +10,7 @@ import type { LocalUnitExecution } from "./EntityLocalUnitBackend.js";
 import { preparePostgreSQLUnit, executePostgreSQLUnit, type PostgreSQLUnitEntity } from "./PostgreSQLLocalUnit.js";
 import { layoutFor, normalizeScalar, pgError, prepareRecord, projected, quote, sqliteStringKey, type PGLayout } from "./PostgreSQLValues.js";
 import { exactCount, orderSQL, pageOptions, PG_OPERATORS, whereSQL } from "./PostgreSQLQuery.js";
+import { resolvePostgreSQLOwner } from "./PostgreSQLOwnership.js";
 
 export class PostgreSQLEntityProvider implements EntityProvider {
     readonly _provider = "postgresql" as const;
@@ -45,15 +46,17 @@ export class PostgreSQLEntityProvider implements EntityProvider {
     }
     async #operation<T>(write: boolean, action: (client: PoolClient) => Promise<T>) {
         if (!this.#initialized || this.#disposed) throw pgError("UNAVAILABLE");
-        return this.#runtime.transaction(this.#identity, write, async client => {
+        const owner = write ? this.#runtime.ordinaryOwner(this.#identity) : undefined;
+        const leave = owner?.enter();
+        try { return await this.#runtime.transaction(this.#identity, write, async client => {
             await verifyEntitySchema(client, this.#namespace, this.#layout);
-            if (write && this.#runtime.localUnitStore([this.#identity])._schema_version === 3) {
+            if (write && this.#runtime.localUnitStore([this.#identity])._schema_version >= 3) {
                 // P2 has no production issuer. Ordinary CRUD must not bypass a required fence.
                 const store = this.#runtime.localUnitStore([this.#identity]);
-                await verifyPostgreSQLFence(client, this.#namespace, store._id);
+                await verifyPostgreSQLFence(client, this.#namespace, store._id, owner?.frame);
             }
             return action(client);
-        });
+        }, () => owner?.finalCheck()); } finally { leave?.(); }
     }
     private static localUnitState(providers: ReadonlyMap<string, PostgreSQLEntityProvider>) {
         const list = [...providers.values()], first = list[0];
@@ -70,25 +73,37 @@ export class PostgreSQLEntityProvider implements EntityProvider {
             .map(([key, field]) => [key, normalizeScalar(layout, key, field._default)]));
     }
     static async verifyLocalUnit(providers: ReadonlyMap<string, PostgreSQLEntityProvider>, o: LocalUnitExecution) {
+        this.localUnitOwnership(providers, o);
         const { store } = this.localUnitState(providers);
         await this.commitLocalUnit(providers, { _unit_id: randomUUID(),
             _records: [{ _entity: providers.keys().next().value!, _id: randomUUID() }] }, { ...o, _fault: undefined });
         return store;
     }
+    static localUnitOwnership(providers: ReadonlyMap<string, PostgreSQLEntityProvider>, o: LocalUnitExecution) {
+        const { first } = this.localUnitState(providers);
+        const identities = [...providers.values()].map(p => p.#identity);
+        const owner = resolvePostgreSQLOwner(o._owner_context, first.#runtime, identities, o._write_entities, true);
+        return owner?.handle._ownership ?? { _mode: "unfenced" as const };
+    }
     static async commitLocalUnit(providers: ReadonlyMap<string, PostgreSQLEntityProvider>, unit: EntityLocalUnit, o: LocalUnitExecution) {
-        // An opaque consumer slot is reserved; production issuance/lifecycle belongs to P3.
-        if (o._owner_context !== undefined) throw localUnitError("E_ENTITY_LOCAL_UNIT_FENCED");
         const { first, store, entities } = this.localUnitState(providers);
-        const revalidate = () => { o._revalidate(); this.localUnitState(providers); };
+        const identities = [...providers.values()].map(p => p.#identity);
+        const writes = unit._records.filter(r => r._create || r._update).map(r => {
+            const provider = providers.get(r._entity); return provider ? provider.#identity._logical_entity_id : r._entity;
+        });
+        const owner = resolvePostgreSQLOwner(o._owner_context, first.#runtime, identities, writes);
+        const revalidate = () => { o._revalidate(); this.localUnitState(providers); owner?.check(first.#runtime, identities, writes); };
         const execution = { ...o, _revalidate: revalidate };
         const prepared = await preparePostgreSQLUnit(entities, unit, execution);
         revalidate(); o._fault?.("after_prepare");
         let finalize: (() => void) | undefined;
-        return first.#runtime.transaction(first.#identity, true, async client => {
-            const result = await executePostgreSQLUnit(client, entities, prepared, store, execution);
+        const leave = owner?.enter(writes.length > 0);
+        try { return await first.#runtime.transaction(first.#identity, true, async client => {
+            const result = await executePostgreSQLUnit(client, entities, prepared, store, execution, owner?.frame);
             finalize = result._finalize;
             return { _records: result._records, _changed: result._changed, _durability: result._durability, _ownership: result._ownership };
         }, () => { if (!finalize) throw localUnitError(); finalize(); });
+        } finally { leave?.(); }
     }
     #columns() { return ["_json", ...this.#layout._fields.map(f => f._column)]; }
     #values(record: any) { return [JSON.stringify(record), ...this.#layout._fields.map(f => projected(f, record[f._name]))]; }
