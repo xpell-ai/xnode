@@ -1,5 +1,9 @@
 # PostgreSQL recovery v4 qualification — Issue #75
 
+> **Historical v4 checkpoint:** the subsequent final targeted recovery finding,
+> correction and current evidence are in [the backup-binding receipt](postgresql-retirement-backup-binding-qualification.md).
+> Original source identities and actual results below are preserved.
+
 Review Candidate — Not Approved. Accountable owner: Yehudit-Miryam.
 Implementation and scoped qualification are complete; independent review and
 owner acceptance remain pending. No merge or Issue closure is authorized.

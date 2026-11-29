@@ -4,6 +4,8 @@ Architecture approved by Yehudit-Miryam; implementation remains a review candida
 See `postgresql-restore-admission-v4-decision.md` and owner approval on Issue #75.
 Scoped qualification is complete; exact artifacts, test results and remaining
 limitations are in [the v4 receipt](postgresql-recovery-v4-qualification.md).
+The final targeted approved-backup correction and current qualification are in
+[the backup-binding receipt](postgresql-retirement-backup-binding-qualification.md).
 No existing store is migrated by startup. Only disposable synthetic stores are
 authorized for this task. No source re-admission, target replacement, HA or
 multi-generation replacement protocol is supplied.
