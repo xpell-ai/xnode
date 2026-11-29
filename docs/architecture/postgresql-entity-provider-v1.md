@@ -142,3 +142,19 @@ Stable sanitized `E_ENTITY_POSTGRESQL_*` errors cover config/placement, unavaila
 Supported after qualification: persistent storage, exact count, server-side pagination, unique scalar constraints/indexes, operation-atomic writes, bounded Hash verification, portable operators and existing in-memory `sum` aggregation.
 
 Unsupported in P1: application-controlled transactions, app-local atomic units, runtime entity handles/raw clients, physical deletion on unregister, arbitrary SQL and unsupported query extensions. P1 alone does not qualify an atomic financial application or multi-instance writer profile.
+
+### P3 legacy index metadata compatibility — owner decision E2
+
+Issue #75 owner decision [7254001645](https://github.com/AimeVerse/aime-operations/issues/75#issuecomment-7254001645)
+recognizes `_index._enum` as opaque legacy index metadata, matching existing
+SQLite behavior. It creates the same nonunique scalar index as an ordinary
+truthy index descriptor; it does **not** restrict the stored value domain.
+Only a field-level `_enum` remains authoritative and enforced by the existing
+normalizer. The nested annotation is never lifted, merged or promoted into a
+SQL constraint, including when both locations occur. Do not describe nested
+metadata as enforced enum support. Required, unique/primary Boolean flags,
+immutable/append-only and all unsupported index/container rules are unchanged;
+unknown other index keys still fail closed. Original definitions remain byte-
+exact. Existing supported schema layouts/DDL and migration checksums do not
+change; this permits only previously rejected legacy metadata shapes. SQLite
+implementation and the narrow Unicode exception remain unchanged.
