@@ -17,6 +17,14 @@ export type PostgreSQLNativeSnapshot = Readonly<{
 }>;
 export type PostgreSQLPausedStore = { _owner: PostgreSQLStoreOwner; _pause: PostgreSQLWritePause; _connection: PostgreSQLConnectionOptions };
 const restoredTargets = new WeakMap<object, string>();
+/** Pinned pg cleanup, including a connect that has not installed end listeners. */
+function cancelNativeClient(client: Client) {
+    const pinned = client as any;
+    clearTimeout(pinned.connectionTimeoutHandle);
+    pinned.connection?.stream?.on("error", () => {});
+    pinned.connection?.stream?.destroy();
+    void client.end().catch(() => {});
+}
 const targetIdentity = (c: PostgreSQLConnectionOptions) => {
     const u = new URL(poolConfiguration(c).connectionString!);
     return canonicalJSON([u.hostname,u.port || "5432",c._database,c._schema,c._expected_store_id,c._expected_inventory_sha256]);
@@ -36,12 +44,16 @@ export async function inspectPostgreSQLStore(options: PostgreSQLPausedStore & { 
     if (inventory._sha256 !== c._expected_inventory_sha256 || c._expected_schema_version !== 3) throw pgError("SCHEMA_MISMATCH");
     const client = new Client({ ...poolConfiguration(c), query_timeout: 5000 });
     client.on("error", () => {});
-    const off = options._owner.onLost(() => { void client.end().catch(() => {}); });
+    let cancelled = false, connected = false, rejectLost!: (error: Error) => void;
+    const lost = new Promise<never>((_, reject) => { rejectLost = reject; });
+    const off = options._owner.onLost(() => {
+        cancelled = true; cancelNativeClient(client); rejectLost(pgError("UNAVAILABLE"));
+    });
     const operation = (async () => {
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
-            await client.connect();
-            timer = setTimeout(() => { void client.end().catch(() => {}); }, 60000);
+            await Promise.race([client.connect(), lost]); connected = true;
+            timer = setTimeout(() => { cancelled = true; cancelNativeClient(client); }, 60000);
             await client.query("SELECT set_config('search_path','pg_catalog',false),set_config('TimeZone','UTC',false)");
             await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
             const meta = (await client.query(`SELECT store_id,schema_version,inventory_sha256 FROM ${pgNamespace(c._schema,"ep_store")} WHERE singleton=TRUE`)).rows;
@@ -87,8 +99,8 @@ export async function inspectPostgreSQLStore(options: PostgreSQLPausedStore & { 
             }
             await client.query("COMMIT"); await options._owner.probe(); assertPostgreSQLPause(options._pause,options._owner);
             return { _store_id:c._expected_store_id,_inventory_sha256:inventory._sha256,_schema_version:3 as const,_entities:output };
-        } catch(error) { try { await client.query("ROLLBACK"); } catch {} throw sanitizedPGError(error); }
-        finally { clearTimeout(timer); off(); await client.end().catch(() => {}); }
+        } catch(error) { if(connected&&!cancelled)try { await client.query("ROLLBACK"); } catch {} throw sanitizedPGError(error); }
+        finally { clearTimeout(timer); off(); if(cancelled||!connected)cancelNativeClient(client);else await client.end().catch(() => {}); }
     })();
     state.trackJob(operation); return operation;
 }
@@ -114,10 +126,12 @@ function nativeEnvironment(c: PostgreSQLConnectionOptions) {
 }
 async function checkReadOnlyBackupRole(c: PostgreSQLConnectionOptions, signal: AbortSignal) {
     const client = new Client(poolConfiguration(c)); client.on("error", () => {});
-    const stop = () => { void client.end().catch(() => {}); }; signal.addEventListener("abort",stop,{once:true});
+    let connected=false,rejectAbort!:(error:Error)=>void;
+    const aborted=new Promise<never>((_,reject)=>{rejectAbort=reject;});
+    const stop = () => { cancelNativeClient(client);rejectAbort(pgError("UNAVAILABLE")); }; signal.addEventListener("abort",stop,{once:true});
     try {
         if (signal.aborted) throw pgError("UNAVAILABLE");
-        await client.connect();
+        await Promise.race([client.connect(),aborted]);connected=true;
         const role = (await client.query(`SELECT current_database() AS database,current_setting('server_version_num') AS version,
             current_setting('fsync') AS fsync,current_setting('full_page_writes') AS pages,
             r.rolsuper,r.rolcreatedb,r.rolcreaterole,r.rolreplication,r.rolbypassrls,
@@ -136,7 +150,7 @@ async function checkReadOnlyBackupRole(c: PostgreSQLConnectionOptions, signal: A
         const meta = (await client.query(`SELECT store_id,schema_version,inventory_sha256 FROM ${pgNamespace(c._schema,"ep_store")} WHERE singleton=TRUE`)).rows;
         if (meta.length !== 1 || meta[0].store_id !== c._expected_store_id || meta[0].schema_version !== 3 ||
             meta[0].inventory_sha256 !== c._expected_inventory_sha256) throw pgError("STORE_IDENTITY");
-    } finally { signal.removeEventListener("abort",stop); await client.end().catch(() => {}); }
+    } finally { signal.removeEventListener("abort",stop);if(signal.aborted||!connected)cancelNativeClient(client);else await client.end().catch(() => {}); }
 }
 function byteCounter(maximum = 512 * 1024 * 1024) {
     let bytes = 0; const digest = createHash("sha256");
@@ -207,9 +221,11 @@ export async function restorePostgreSQLStore(options: { _connection:PostgreSQLCo
     if (hash.digest("hex") !== options._archive_sha256) throw pgError("RESTORE_AUTHORITY");
     const tool = checkedTool(options._tool,"pg_restore"), c=options._connection;
     const client = new Client(poolConfiguration(c));client.on("error",()=>{});
-    const abort = new AbortController(), timer=setTimeout(()=>{abort.abort();void client.end().catch(()=>{});},60000);
+    let connected=false,rejectAbort!:(error:Error)=>void;
+    const aborted=new Promise<never>((_,reject)=>{rejectAbort=reject;});
+    const abort = new AbortController(), timer=setTimeout(()=>{abort.abort();cancelNativeClient(client);rejectAbort(pgError("UNAVAILABLE"));},60000);
     try {
-        await client.connect();
+        await Promise.race([client.connect(),aborted]);connected=true;
         const role = (await client.query(`SELECT current_database() AS database,current_setting('server_version_num') AS version,
             r.rolsuper,r.rolcreatedb,r.rolcreaterole,r.rolreplication,r.rolbypassrls,
             (SELECT datdba=r.oid FROM pg_database WHERE datname=current_database()) AS owner
@@ -231,5 +247,5 @@ export async function restorePostgreSQLStore(options: { _connection:PostgreSQLCo
         const result=Object.freeze({...receipt,_state:"restored-pending-qualification" as const});
         restoredTargets.set(result,targetIdentity(c)); return result;
     }catch(error){throw sanitizedPGError(error);}
-    finally{clearTimeout(timer);await client.end().catch(()=>{});}
+    finally{clearTimeout(timer);if(abort.signal.aborted||!connected)cancelNativeClient(client);else await client.end().catch(()=>{});}
 }

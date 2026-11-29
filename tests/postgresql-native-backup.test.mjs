@@ -5,6 +5,8 @@ import path from 'node:path';
 import os from 'node:os';
 import {createHash,randomUUID} from 'node:crypto';
 import {Writable} from 'node:stream';
+import {fork} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
 import {ownerFixture} from './postgresql-owner-fixture.mjs';
 import {fixture} from './postgresql-fixture.mjs';
 import {dumpPostgreSQLStore,restorePostgreSQLStore,inspectPostgreSQLStore,provisionPostgreSQLBackupRole,
@@ -21,6 +23,14 @@ async function scratch(t,bytes){
   await handle.writeFile(bytes);await handle.sync();t.after(async()=>{await handle.close();await fs.rmdir(root);});return handle;
 }
 const sha=b=>createHash('sha256').update(b).digest('hex');
+test('owner loss during native snapshot connection establishment cancels the job and closes ownership within its bound',async t=>{
+  const f=await ownerFixture(t,{acquire:false});
+  const child=fork(fileURLToPath(new URL('./postgresql-native-backup-cancel-worker.mjs',import.meta.url)),[],{env:{...process.env,XPELL_PG75_ACTOR:JSON.stringify({config:f.config,options:f.options,definitions:f.definitions,entities:f.entities})},stdio:['ignore','pipe','pipe','ipc']});
+  t.after(()=>{if(child.exitCode===null&&child.signalCode===null)child.kill('SIGKILL');});
+  let result,logs='';child.on('message',r=>result=r);child.stdout.on('data',b=>logs+=b);child.stderr.on('data',b=>logs+=b);
+  const timer=setTimeout(()=>child.kill('SIGKILL'),10000),code=await new Promise(resolve=>child.once('exit',resolve));clearTimeout(timer);
+  assert.equal(code,0,JSON.stringify(result??{})+' '+logs);assert.deepEqual(result,{ok:true});
+});
 test('real pg_dump/pg_restore preserve full records and schema; one-shot role provisioning cannot revive a retired source',async t=>{
   const f=await ownerFixture(t,{backup:true}),id=randomUUID(),bound=await f.bind();
   assert.equal((await bound.commit({_unit_id:randomUUID(),_records:[{_entity:'effects',_id:id,_expect:null,_create:{_id:id,key:id,amount:17}}]}))._ok,true);
