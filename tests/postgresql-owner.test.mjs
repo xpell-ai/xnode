@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { ownerFixture } from './postgresql-owner-fixture.mjs';
+import {assertPostgreSQLStoreOwner} from '../dist/index.js';
 const code = r => r?._result?._code;
 const record = (entity = 'effects', id = randomUUID()) => ({ _entity: entity, _id: id, _expect: null, _create: { _id: id, key: id, amount: 1 } });
 const unit = (...rows) => ({ _unit_id: randomUUID(), _records: rows });
@@ -27,7 +28,8 @@ async function actor(t, f) {
 test('genuine owner issues epoch-v1 receipts; protected CRUD denied, owner-bound CRUD works', async t => {
   const f = await ownerFixture(t);
   assert.deepEqual(f.owner._ownership, { _mode: 'epoch-v1', _owner_id: f.owner._ownership._owner_id, _epoch: '1' });
-  await f.owner.probe();
+  await f.owner.probe();assertPostgreSQLStoreOwner(f.owner);
+  for(const fake of [{},structuredClone(f.owner._context),{...f.owner}])assert.throws(()=>assertPostgreSQLStoreOwner(fake),fenced);
   const bound = await f.bind(), create = record();
   assert.deepEqual(bound._durability_contract._ownership, f.owner._ownership);
   const result = await bound.commit(unit(create));

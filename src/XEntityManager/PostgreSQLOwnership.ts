@@ -243,3 +243,8 @@ export function assertPostgreSQLPause(token: PostgreSQLWritePause, owner: Postgr
     if (connection) state.matchesConnection(connection);
     return state;
 }
+/** Native capability check only; never issues authority from an object shape. */
+export function assertPostgreSQLStoreOwner(owner: PostgreSQLStoreOwner) {
+    const state=owner && contexts.get(owner._context);
+    if(!state || state.handle!==owner)throw denied();state.assertOwned();
+}

@@ -108,6 +108,7 @@ export {
 export { XNode, type XNodeOptions } from "./XServer/XNode.js";
 export { createPostgreSQLRuntime } from "./XEntityManager/PostgreSQLRuntime.js";
 export type { PostgreSQLOwnerOptions, PostgreSQLOwnerPolicy, PostgreSQLStoreOwner, PostgreSQLWritePause } from "./XEntityManager/PostgreSQLOwnership.js";
+export { assertPostgreSQLStoreOwner } from "./XEntityManager/PostgreSQLOwnership.js";
 export { inspectPostgreSQLStore, dumpPostgreSQLStore, restorePostgreSQLStore } from "./XEntityManager/PostgreSQLNativeBackup.js";
 export type { PostgreSQLNativeSnapshot, PostgreSQLNativeTool, PostgreSQLPausedStore } from "./XEntityManager/PostgreSQLNativeBackup.js";
 export { inspectPostgreSQLSource, retirePostgreSQLSource, verifyPostgreSQLSourceRetirement, assertPostgreSQLSourceRetired } from "./XEntityManager/PostgreSQLSourceRetirement.js";
