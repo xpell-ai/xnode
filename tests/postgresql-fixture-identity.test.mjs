@@ -20,7 +20,7 @@ test('Issue76 guard rejects foreign marker identities before creating a database
  process.env.XPELL_PG_TEST_CLUSTER=cluster;
  try {
   await assert.rejects(()=>fixture(t));
-  for(const change of [{_purpose:'foreign'},{_version:0},{cluster:original},{port:marker.port+1},{socket:'/foreign'},
+  for(const change of [{},{_purpose:'foreign'},{_version:0},{cluster:original},{port:marker.port+1},{socket:'/foreign'},
     {pid:marker.pid+1},{binary_sha256:'0'.repeat(64)},{version:'postgres (PostgreSQL) 17.11'}]) {
    fs.writeFileSync(path.join(root,'fixture-identity.json'),JSON.stringify({...marker,cluster,...change}));
    await assert.rejects(()=>fixture(t));assert.deepEqual(await inventory(),before);
