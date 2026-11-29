@@ -1,5 +1,9 @@
 # PostgreSQL native source retirement — P3
 
+> **Recovery NO-GO (2026-11-29):** source retirement does not select one
+> restored physical target. See the [proposed v4 decision](postgresql-restore-admission-v4-decision.md).
+> Existing implementation below is historical and has not been corrected.
+
 Issue: AimeVerse/aime-operations#75. Accountable owner: Yehudit-Miryam.
 Option A approval: https://github.com/AimeVerse/aime-operations/issues/75#issuecomment-7253327512.
 Status: implementation under qualification; not acceptance or permission to operate a live source.
