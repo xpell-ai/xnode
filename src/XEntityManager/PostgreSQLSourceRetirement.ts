@@ -36,11 +36,28 @@ async function connect(c: PostgreSQLConnectionOptions) {
     const client = new Client({ ...poolConfiguration(c), connectionTimeoutMillis: 5000, query_timeout: 10000,
         statement_timeout: 10000, lock_timeout: 10000, idle_in_transaction_session_timeout: 10000 });
     client.on("error", () => {});
+    let connected = false;
     try {
         await client.connect();
+        connected = true;
         await client.query("SELECT set_config('search_path','pg_catalog',false),set_config('synchronous_commit','on',false)");
         return client;
-    } catch { await client.end().catch(() => {}); throw denied(); }
+    } catch {
+        // The pinned driver's connect() can reject synchronously when native
+        // network policy denies Socket.connect. Never send a Terminate packet
+        // through that unopened socket: it can emit an unhandled cleanup error.
+        const stream = (client as any).connection?.stream;
+        stream?.on("error", () => {}); stream?.destroy();
+        if (connected) await client.end().catch(() => {});
+        else {
+            // A synchronous connect denial precedes the driver's end listeners.
+            // Its end promise cannot complete; clear the pinned connect timer,
+            // close the socket, mark ending through the public API and reject.
+            clearTimeout((client as any).connectionTimeoutHandle);
+            void client.end().catch(() => {});
+        }
+        throw denied();
+    }
 }
 async function identity(client: Client, c: PostgreSQLConnectionOptions): Promise<PostgreSQLSourceAnchor> {
     const r = (await client.query(`SELECT d.oid::text AS db,n.oid::text AS schema,

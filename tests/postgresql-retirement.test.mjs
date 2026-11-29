@@ -8,21 +8,26 @@ import { ownerFixture } from './postgresql-owner-fixture.mjs';
 import { inspectPostgreSQLSource, retirePostgreSQLSource, verifyPostgreSQLSourceRetirement, assertPostgreSQLSourceRetired } from '../dist/index.js';
 
 const denied=e=>e?._code==='E_ENTITY_POSTGRESQL_SOURCE_RETIREMENT';
+test('synchronous native network denial rejects retirement proof without an asynchronous socket cleanup crash',async t=>{
+  const f=await prepare(t),result=await actor(t,f.options,'postgresql-retirement-denied-worker.mjs',true);
+  assert.equal(result.ok,true);assert.equal(result.code,'E_ENTITY_POSTGRESQL_SOURCE_RETIREMENT');
+});
 async function prepare(t) {
   const f=await ownerFixture(t), pause=await f.owner.quiesce();
   const source=await inspectPostgreSQLSource({_connection:f.maintenance._connection,_owner:f.owner,_pause:pause});
   const options={_connection:f.maintenance._connection,_runtime_role:f.role,_owner_role:f.leaseRole,_source:source};
   return {...f,pause,source,options,retire:()=>retirePostgreSQLSource({...options,_owner:f.owner,_pause:pause,_authorize_source_retirement:true})};
 }
-async function actor(t,options,worker='postgresql-retirement-worker.mjs') {
+async function actor(t,options,worker='postgresql-retirement-worker.mjs',waitExit=false) {
   const child=fork(fileURLToPath(new URL('./'+worker,import.meta.url)),[],{env:{...process.env,
     XPELL_PG75_RETIREMENT:JSON.stringify(options),XPELL_PG75_ACTOR:JSON.stringify(options)},stdio:['ignore','pipe','pipe','ipc']});
   t.after(()=>{if(child.exitCode===null)child.kill('SIGKILL');});
   return new Promise((resolve,reject)=>{
+    let result;
     const timer=setTimeout(()=>reject(Error('retirement actor deadline')),15000);
-    child.once('message',r=>{clearTimeout(timer);resolve(r);});
+    child.once('message',r=>{result=r;if(!waitExit){clearTimeout(timer);resolve(r);}});
     child.once('error',e=>{clearTimeout(timer);reject(e);});
-    child.once('exit',c=>{clearTimeout(timer);if(c)reject(Error('retirement actor exit'));});
+    child.once('exit',c=>{clearTimeout(timer);if(c)reject(Error('retirement actor exit'));else if(waitExit)resolve(result);});
   });
 }
 
