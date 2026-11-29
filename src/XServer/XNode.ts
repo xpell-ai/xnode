@@ -14,6 +14,7 @@ import { XAI } from "../XAI/XAI.js";
 import FlowManagerModule from "../XFM/FlowManagerModule.js";
 import { XEntityManager } from "../XEntityManager/XEntityManager.js";
 import { createPostgreSQLRuntime, type PostgreSQLRuntimeOptions } from "../XEntityManager/PostgreSQLRuntime.js";
+import type { PostgreSQLOwnerOptions } from "../XEntityManager/PostgreSQLOwnership.js";
 import {
     XDB, XDBStorageFS, XDBStorageSqlite, type IXDBStorage
 } from "../XDB/index.js";
@@ -383,6 +384,12 @@ export class XNode {
      * Fence new work immediately, close owned resources, and settle an in-progress
      * startup. Application load hooks must settle; arbitrary user code is not cancelled.
      */
+    /** Explicit native business-store authority, separate from generic node startup. */
+    acquirePostgreSQLStoreOwner(options: PostgreSQLOwnerOptions) {
+        if (!this._started || this._terminal || !this._entity_manager) throw new XNodeStartupError("E_XNODE_NOT_READY", "Native ownership requires a started node");
+        return this._entity_manager.acquirePostgreSQLStoreOwner(options);
+    }
+
     stop(): Promise<void> {
         if (this._shutdown) return this._shutdown;
         this._stopping = true;

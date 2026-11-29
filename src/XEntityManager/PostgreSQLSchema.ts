@@ -206,6 +206,36 @@ export async function initializePostgreSQLStore(options: PostgreSQLMaintenanceOp
     });
 }
 
+/** Explicit role prerequisite only: no v3 DDL/checksum or runtime grant changes. */
+export async function provisionPostgreSQLOwnerRole(options: PostgreSQLMaintenanceOptions & { _owner_role: string; _authorize_owner_role: true }) {
+    if (options._authorize_owner_role !== true || options._connection._expected_schema_version !== 3 ||
+        options._owner_role === options._runtime_role) throw pgError("ROLE");
+    safeIdentifier(options._owner_role);
+    const c = options._connection, inventory = postgresqlInventory(options._entities);
+    if (inventory._sha256 !== c._expected_inventory_sha256) throw pgError("SCHEMA_MISMATCH");
+    return maintenance(options, async client => {
+        const ns = (name: string) => pgNamespace(c._schema, name), role = quote(options._owner_role);
+        const r = (await client.query("SELECT rolsuper,rolcreatedb,rolcreaterole,rolreplication,rolbypassrls,pg_has_role(rolname,current_user,'MEMBER') AS owner_member FROM pg_roles WHERE rolname=$1", [options._owner_role])).rows;
+        if (r.length !== 1 || Object.values(r[0]).some(Boolean)) throw pgError("ROLE");
+        const store = (await client.query(`SELECT store_id,schema_version,inventory_sha256 FROM ${ns("ep_store")} WHERE singleton=TRUE`)).rows;
+        if (store.length !== 1 || store[0].store_id !== c._expected_store_id || store[0].schema_version !== 3 ||
+            store[0].inventory_sha256 !== inventory._sha256) throw pgError("STORE_IDENTITY");
+        const migrations = (await client.query(`SELECT version,checksum,description FROM ${ns("ep_migrations")} ORDER BY version`)).rows;
+        if (migrations.length !== 3 || migrations.some((m, i) => m.version !== i + 1 || m.checksum !== MIGRATION_CHECKSUMS[i + 1]) ||
+            migrations[2].description !== "fence-v1:" + await fingerprint(client, c._schema, "ep_fence")) throw pgError("SCHEMA_MISMATCH");
+        const unsafe = (await client.query(`SELECT EXISTS(SELECT 1 FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
+            WHERE n.nspname=$1 AND t.relkind='r' AND t.relname<>'ep_fence' AND
+            (pg_has_role($2,t.relowner,'MEMBER') OR has_table_privilege($2,t.oid,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+            OR has_any_column_privilege($2,t.oid,'INSERT,UPDATE'))) AS unsafe`, [c._schema, options._owner_role])).rows[0];
+        if (unsafe.unsafe) throw pgError("ROLE");
+        await client.query(`REVOKE CREATE,TEMPORARY ON DATABASE ${quote(c._database)} FROM ${role}; GRANT CONNECT ON DATABASE ${quote(c._database)} TO ${role}`);
+        await client.query(`GRANT USAGE ON SCHEMA ${quote(c._schema)} TO ${role}`);
+        for (const table of ["ep_store", "ep_migrations", "ep_entities", "ep_fence"]) await client.query(`GRANT SELECT ON ${ns(table)} TO ${role}`);
+        await client.query(`GRANT UPDATE(owner_id,epoch,lock_anchor) ON ${ns("ep_fence")} TO ${role}`);
+        return { _store_id: c._expected_store_id, _owner_role: options._owner_role, _schema_version: 3 as const };
+    });
+}
+
 type PostgreSQLMigrationResult<V extends 2 | 3> = { _store_id: string; _schema_version: V; _inventory_sha256: string };
 export function migratePostgreSQLStore(options: PostgreSQLMaintenanceOptions & { _from_version: 1; _to_version: 2 }): Promise<PostgreSQLMigrationResult<2>>;
 export function migratePostgreSQLStore(options: PostgreSQLMaintenanceOptions & { _from_version: 2; _to_version: 3 }): Promise<PostgreSQLMigrationResult<3>>;

@@ -5,6 +5,7 @@ import { Pool, type PoolClient, type PoolConfig } from "pg";
 import type { EntityPhysicalIdentity, EntityStorageScope } from "./EntityProvider.js";
 import { resolve_entity_scope_identity } from "./EntityScope.js";
 import { canonicalJSON, definitionDigest, digest, pgError, quote } from "./PostgreSQLValues.js";
+import type { NativePostgreSQLOwner, PostgreSQLOwnerOptions } from "./PostgreSQLOwnership.js";
 
 export type PostgreSQLConnectionOptions = {
     _connection_string_env: string; _database: string; _schema: string; _expected_store_id: string;
@@ -20,7 +21,7 @@ export type PostgreSQLPlacement = {
 export type PostgreSQLRuntimeOptions = { _connections: Record<string, PostgreSQLConnectionOptions>; _placements: PostgreSQLPlacement[] };
 export type PostgreSQLRuntimeHandle = { readonly _kind: "postgresql-runtime-v1"; close(): Promise<void>; diagnostics(): ReturnType<PostgreSQLRuntime["diagnostics"]> };
 type Limits = { acquire: number; connect: number; statement: number; lock: number; idleTransaction: number; idle: number; drain: number; max: number; waiting: number };
-type Entry = { config: PostgreSQLConnectionOptions; pool: Pool; limits: Limits; admitted: number; clients: Set<PoolClient>; idleFailures: number };
+type Entry = { config: PostgreSQLConnectionOptions; pool: Pool; limits: Limits; admitted: number; clients: Set<PoolClient>; idleFailures: number; connectionString: string };
 type CheckoutAttempt = { client?: PoolClient; expired: boolean };
 export const pgNamespace = (schema: string, name: string) => `${quote(schema)}.${quote(name)}`;
 export function safeIdentifier(value: string) {
@@ -93,6 +94,11 @@ export class PostgreSQLRuntime {
     #appContexts = new Map<string, Entry>();
     #forced = new WeakSet<PoolClient>();
     #errorHandlers = new WeakMap<PoolClient, () => void>();
+    #owners = new Map<Entry, NativePostgreSQLOwner>();
+    #closedEntries = new Set<Entry>();
+    #entryClosures = new Map<Entry, Promise<void>>();
+    #ownerAcquiring = new Set<Entry>();
+    #ownerAttempts = new Map<Entry, Promise<unknown>>();
 
     constructor(options: PostgreSQLRuntimeOptions) {
         allowedProperties(options, ["_connections", "_placements"]);
@@ -112,9 +118,10 @@ export class PostgreSQLRuntime {
                     if (canonicalJSON(entry.config) !== canonicalJSON(config)) throw pgError("CONFIG_CONFLICT");
                 } else {
                     if (storeIdentities.has(config._expected_store_id)) throw pgError("CONFIG_CONFLICT");
-                    entry = { config, limits, pool: new Pool(poolConfig), admitted: 0, clients: new Set(), idleFailures: 0 };
+                    entry = { config, limits, pool: new Pool(poolConfig), admitted: 0, clients: new Set(), idleFailures: 0,
+                        connectionString: poolConfig.connectionString! };
                     const owned = entry;
-                    owned.pool.on("error", () => { owned.idleFailures++; });
+                    owned.pool.on("error", () => { owned.idleFailures++; this.#owners.get(owned)?.revoke(); });
                     physical.set(key, entry);
                     storeIdentities.add(config._expected_store_id);
                 }
@@ -147,6 +154,35 @@ export class PostgreSQLRuntime {
 
     /** Native startup policy only; no database handles or command authority. */
     requiredEntityIdentities() { return [...this.#placements.keys()]; }
+
+    /** Native manager bridge. Never present on the public runtime handle. */
+    async acquireStoreOwner(options: PostgreSQLOwnerOptions, identities: readonly EntityPhysicalIdentity[]) {
+        const entry = this.#entries.get(options._connection);
+        if (!entry || this.#closed || this.#closedEntries.has(entry) || this.#owners.has(entry) || this.#ownerAcquiring.has(entry) ||
+            !identities.length || identities.some(i => this.#entry(i) !== entry) ||
+            [...this.#placements].filter(([, p]) => p.entry === entry).length !== identities.length) throw pgError("CONFIG");
+        this.#ownerAcquiring.add(entry);
+        const attempt = Promise.resolve().then(async () => {
+            const { NativePostgreSQLOwner } = await import("./PostgreSQLOwnership.js");
+            const owner = await NativePostgreSQLOwner.acquire({ _runtime: this, _connection: entry.config, _identities: identities,
+                _runtime_connection_string: entry.connectionString,
+                _is_closed: () => this.#closed || this.#closedEntries.has(entry),
+                _drain_close: () => this.#closeEntry(entry) }, options);
+            if (this.#closed || this.#closedEntries.has(entry)) { owner.revoke(); await owner.closeSession(); throw pgError("UNAVAILABLE"); }
+            this.#owners.set(entry, owner);
+            return owner.handle;
+        });
+        this.#ownerAttempts.set(entry, attempt);
+        try { return await attempt; }
+        finally { this.#ownerAcquiring.delete(entry); this.#ownerAttempts.delete(entry); }
+    }
+
+    /** Provider-internal ordinary CRUD guard; opaque authority is never accepted from command data. */
+    ordinaryOwner(identity: EntityPhysicalIdentity) {
+        const owner = this.#owners.get(this.#entry(identity));
+        owner?.ordinary(identity);
+        return owner;
+    }
     requiresRegistration(app_id: unknown, env: unknown, definition: any) {
         const provider = String(definition?._storage?._provider ?? "xdb").trim().toLowerCase();
         if (provider === "postgresql") return true;
@@ -189,7 +225,7 @@ export class PostgreSQLRuntime {
     }
     #entry(identity: EntityPhysicalIdentity) {
         const placement = this.#placements.get(identity._physical_identity);
-        if (!placement || this.#closed) throw pgError("UNAVAILABLE");
+        if (!placement || this.#closed || this.#closedEntries.has(placement.entry)) throw pgError("UNAVAILABLE");
         return placement.entry;
     }
     async #verify(client: PoolClient, entry: Entry) {
@@ -211,7 +247,7 @@ export class PostgreSQLRuntime {
         try {
             client = await entry.pool.connect(); entry.clients.add(client);
             attempt.client = client;
-            const owned = client, handler = () => this.#destroy(entry, owned);
+            const owned = client, handler = () => { this.#owners.get(entry)?.revoke(); this.#destroy(entry, owned); };
             this.#errorHandlers.set(client, handler); client.on("error", handler);
             if (attempt.expired) { this.#destroy(entry, client); throw pgError("TIMEOUT"); }
             await this.#verify(client, entry); return client;
@@ -285,21 +321,34 @@ export class PostgreSQLRuntime {
             _total: e.pool.totalCount, _idle: e.pool.idleCount, _waiting: e.pool.waitingCount, _admitted: e.admitted, _idle_errors: e.idleFailures })) };
     }
 
+    #closeEntry(e: Entry): Promise<void> {
+        const existing = this.#entryClosures.get(e);
+        if (existing) return existing;
+        this.#closedEntries.add(e);
+        const closing = Promise.resolve().then(async () => {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            try {
+                await Promise.race([e.pool.end(), new Promise<never>((_, reject) => { timer = setTimeout(() => {
+                    for (const c of e.clients) this.#destroy(e, c);
+                    reject(pgError("DRAIN_TIMEOUT"));
+                }, e.limits.drain); })]);
+            } finally {
+                clearTimeout(timer);
+                await Promise.allSettled([this.#ownerAttempts.get(e)]);
+                await this.#owners.get(e)?.closeSession();
+            }
+        });
+        this.#entryClosures.set(e, closing); this.#owners.get(e)?.revoke(); return closing;
+    }
+
     close(): Promise<void> {
         if (this.#closing) return this.#closing;
         this.#closed = true;
-        this.#closing = (async () => {
-            const results = await Promise.allSettled([...new Set(this.#entries.values())].map(async e => {
-                let timer: ReturnType<typeof setTimeout> | undefined;
-                try {
-                    await Promise.race([e.pool.end(), new Promise<never>((_, reject) => { timer = setTimeout(() => {
-                        for (const c of e.clients) this.#destroy(e, c);
-                        reject(pgError("DRAIN_TIMEOUT"));
-                    }, e.limits.drain); })]);
-                } finally { clearTimeout(timer); }
-            }));
+        this.#closing = Promise.resolve().then(async () => {
+            const results = await Promise.allSettled([...new Set(this.#entries.values())].map(e => this.#closeEntry(e)));
             if (results.some(r => r.status === "rejected")) throw pgError("DRAIN_TIMEOUT");
-        })();
+        });
+        for (const owner of this.#owners.values()) owner.revoke();
         return this.#closing;
     }
 }

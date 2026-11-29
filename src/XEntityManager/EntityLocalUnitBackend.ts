@@ -11,6 +11,7 @@ export type LocalUnitExecution = {
     _clock: () => number; _fault?: (point: string) => void;
     _hash_policy?: EntityLocalUnitHashPolicy; _limits: EntityLocalUnitCapacityLimits;
     _revalidate: () => void; _strict_final_checks: boolean; _owner_context?: EntityLocalUnitOwnerContext;
+    _write_entities?: readonly string[];
 };
 export type LocalUnitResult = {
     _records: { _entity: string; _record: any }[];
@@ -21,6 +22,7 @@ export type NativeLocalUnitBackend = {
     _backend: "sqlite" | "postgresql";
     createDefaults(entity: string, input: Record<string, unknown>): Record<string, unknown>;
     verify(options: LocalUnitExecution): Promise<EntityLocalUnitStoreIdentity>;
+    ownership(options: LocalUnitExecution): EntityLocalUnitOwnership;
     commit(unit: EntityLocalUnit, options: LocalUnitExecution): Promise<LocalUnitResult>;
 };
 
@@ -82,6 +84,7 @@ export function resolveNativeLocalUnitBackend(providers: ReadonlyMap<string, Ent
                 o._limits, o._revalidate, undefined, o._strict_final_checks);
         };
         return Object.freeze({ _backend: "sqlite" as const, commit,
+            ownership: () => ({ _mode: "unfenced" as const }),
             createDefaults: (name: string, input: Record<string, unknown>) => SQLiteEntityProvider.localUnitCreateDefaults(sqlite.get(name)!, input), verify: async (o: LocalUnitExecution) => {
             await commit({ _unit_id: randomUUID(), _records: [{ _entity: providers.keys().next().value!, _id: randomUUID() }] },
                 { ...o, _fault: undefined });
@@ -91,6 +94,7 @@ export function resolveNativeLocalUnitBackend(providers: ReadonlyMap<string, Ent
     if (list.every(p => p instanceof PostgreSQLEntityProvider)) {
         const pg = providers as ReadonlyMap<string, PostgreSQLEntityProvider>;
         return Object.freeze({ _backend: "postgresql" as const,
+            ownership: (o: LocalUnitExecution) => PostgreSQLEntityProvider.localUnitOwnership(pg, o),
             createDefaults: (name: string, input: Record<string, unknown>) => PostgreSQLEntityProvider.localUnitCreateDefaults(pg.get(name)!, input),
             verify: (o: LocalUnitExecution) => PostgreSQLEntityProvider.verifyLocalUnit(pg, o),
             commit: (unit: EntityLocalUnit, o: LocalUnitExecution) => PostgreSQLEntityProvider.commitLocalUnit(pg, unit, o) });
