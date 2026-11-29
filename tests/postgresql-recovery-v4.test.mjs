@@ -12,9 +12,10 @@ import {ownerFixture} from './postgresql-owner-fixture.mjs';
 import {fixture} from './postgresql-fixture.mjs';
 import {getPostgreSQLRuntime} from '../dist/XEntityManager/PostgreSQLRuntime.js';
 import {MIGRATION_CHECKSUMS} from '../dist/XEntityManager/PostgreSQLSchema.js';
+import {canonicalJSON} from '../dist/XEntityManager/PostgreSQLValues.js';
 import {migratePostgreSQLStore,provisionPostgreSQLBackupRole,provisionPostgreSQLVerificationRole,inspectPostgreSQLSource,
  dumpPostgreSQLStore,restorePostgreSQLStore,provisionPostgreSQLRestoredRoles,retirePostgreSQLSource,
- selectPostgreSQLRestoreTarget,verifyPostgreSQLTargetAdmission,admitPostgreSQLRestoredTarget} from '../dist/index.js';
+ selectPostgreSQLRestoreTarget,verifyPostgreSQLTargetAdmission,verifyPostgreSQLSourceRetirement,admitPostgreSQLRestoredTarget} from '../dist/index.js';
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const tool=async name=>{const p=path.join(process.env.XPELL_PG_TEST_BIN,name);return {_path:p,_sha256:sha(await fs.readFile(p))};};
 async function scratch(t,bytes){const root=await fs.mkdtemp(path.join(os.tmpdir(),'issue75-v4-'));await fs.chmod(root,0o700);const f=await fs.open(path.join(root,'plain'),'wx+',0o600);await fs.unlink(path.join(root,'plain'));await f.writeFile(bytes);await f.sync();t.after(async()=>{await f.close();await fs.rmdir(root);});return f;}
@@ -28,7 +29,7 @@ async function source(t){
  const bytes=Buffer.concat(chunks),archive=await scratch(t,bytes),origin={_source:anchor,_backup_id:randomUUID(),_archive_sha256:sha(bytes)};
  const authority={_connection:{...f.maintenance._connection,_connection_string_env:f.verificationEnv},_runtime_role:f.role,_owner_role:f.leaseRole};
  const maintenance={...authority,_connection:f.maintenance._connection};
- return {...f,pause,anchor,archive,origin,authority,sourceMaintenance:maintenance,retire:()=>retirePostgreSQLSource({...maintenance,_source:anchor,_owner:f.owner,_pause:pause,_authorize_source_retirement:true})};
+ return {...f,pause,anchor,archive,origin,authority,sourceMaintenance:maintenance,retire:()=>retirePostgreSQLSource({...maintenance,_source:anchor,_origin:origin,_owner:f.owner,_pause:pause,_authorize_source_retirement:true})};
 }
 async function target(t,s,origin=s.origin){
  const f=await fixture(t,s.definitions,{uninitialized:true,nativeOwnerRole:true,nativeBackupRole:true,connection:{_expected_schema_version:4,_expected_store_id:s.anchor._store_id}});
@@ -54,7 +55,7 @@ test('v4 migration preserves immutable v1-v3 checksums and quiesces an existing 
  await migratePostgreSQLStore(input);assert.throws(()=>f.owner.assertOwned());const rows=(await c.query('SELECT * FROM xpell73.ep_migrations ORDER BY version')).rows;assert.deepEqual(rows.slice(0,3),before);assert.deepEqual(rows.map(r=>r.checksum),MIGRATION_CHECKSUMS.slice(1));
 });
 test('v4 two physical clones compete for one durable target; read-only quarantine, immutable selection, actual writes and restarts',async t=>{
- const s=await source(t),a=await target(t,s),b=await target(t,s,{...s.origin,_backup_id:randomUUID()});
+ const s=await source(t),a=await target(t,s),b=await target(t,s);
  for(const f of [a,b]){const c=await f.client();const table=f.inventory._layouts[0]._table;assert.equal((await c.query('SELECT has_table_privilege(current_user,$1,\'INSERT,UPDATE,DELETE\') AS w',['xpell73."'+table+'"'])).rows[0].w,false);}
  await s.retire();const attempts=await Promise.allSettled([selectPostgreSQLRestoreTarget(a.selection),selectPostgreSQLRestoreTarget(b.selection)]);assert.equal(attempts.filter(r=>r.status==='fulfilled').length,1);
  const winner=attempts[0].status==='fulfilled'?a:b,loser=winner===a?b:a,proof=attempts.find(r=>r.status==='fulfilled').value;
@@ -153,4 +154,36 @@ test('v4 target admission cannot grant business writes to a different runtime ro
  await assert.rejects(()=>admitPostgreSQLRestoredTarget({...a.maintenance,_runtime_role:a.backupRole,_admission:proof,_authorize_target_admission:true}),e=>e._code==='E_ENTITY_POSTGRESQL_ROLE');
  const c=await a.client('owner');assert.equal((await c.query('SELECT lifecycle FROM xpell73.ep_store_instance')).rows[0].lifecycle,'quarantined');
  await admitPostgreSQLRestoredTarget({...a.maintenance,_admission:proof,_authorize_target_admission:true});
+});
+
+test('v4 retirement pins the approved backup before selection and independently rechecks it on restart',async t=>{
+ const s=await source(t),old=await target(t,s,{...s.origin,_backup_id:randomUUID()}),current=await target(t,s);
+ const retirement={...s.sourceMaintenance,_source:s.anchor,_owner:s.owner,_pause:s.pause,_authorize_source_retirement:true};
+ await assert.rejects(()=>retirePostgreSQLSource(retirement));
+ await assert.rejects(()=>retirePostgreSQLSource({...retirement,_origin:{...s.origin,_source:{...s.anchor,_epoch:'2'}}}));
+ await s.owner.probe();const c=await s.client('owner');assert.equal((await c.query('SELECT lifecycle FROM xpell73.ep_store_instance')).rows[0].lifecycle,'active');
+ await s.retire();
+ await assert.rejects(()=>selectPostgreSQLRestoreTarget(old.selection));
+ assert.equal((await c.query('SELECT selected_target FROM xpell73.ep_restore_admission')).rows[0].selected_target,null,'Rejected backup must not consume the immutable selection slot');
+ const proof=await selectPostgreSQLRestoreTarget(current.selection);await admitPostgreSQLRestoredTarget({...current.maintenance,_admission:proof,_authorize_target_admission:true});
+ await old.owner.close();await current.owner.close();assert.equal((await actor(t,current,s)).ok,true);
+ const approved=(await c.query('SELECT source_anchor FROM xpell73.ep_restore_admission')).rows[0].source_anchor;
+ assert.deepEqual(JSON.parse(approved),s.origin);
+ for(const altered of [{...s.origin,_backup_id:randomUUID()},{...s.origin,_archive_sha256:'0'.repeat(64)},s.anchor]) {
+  // Maintenance-only fault injection leaves the selected target/provenance
+  // intact: restart must also check the independent retirement binding.
+  await c.query('ALTER TABLE xpell73.ep_restore_admission DISABLE TRIGGER ep_recovery_guard');
+  await c.query('UPDATE xpell73.ep_restore_admission SET source_anchor=$1',[canonicalJSON(altered)]);
+  await c.query('ALTER TABLE xpell73.ep_restore_admission ENABLE TRIGGER ep_recovery_guard');
+  try{
+   if('_source' in altered)await verifyPostgreSQLSourceRetirement({...s.authority,_source:s.anchor});
+   await assert.rejects(()=>verifyPostgreSQLTargetAdmission({_connection:current.connection,_source_authority:s.authority}));
+   assert.equal((await actor(t,current,s)).ok,false);
+  }finally{
+   await c.query('ALTER TABLE xpell73.ep_restore_admission DISABLE TRIGGER ep_recovery_guard');
+   await c.query('UPDATE xpell73.ep_restore_admission SET source_anchor=$1',[approved]);
+   await c.query('ALTER TABLE xpell73.ep_restore_admission ENABLE TRIGGER ep_recovery_guard');
+  }
+ }
+ assert.equal((await actor(t,current,s)).ok,true);
 });

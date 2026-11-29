@@ -29,9 +29,20 @@ immutable update/delete/truncate triggers and reviewed fingerprints protect the
 metadata. Disabled/replica/always triggers, unlogged tables, missing constraints
 and non-maintenance metadata writes fail verification.
 
-Original-source retirement records the exact original anchor and retirement
+Original-source retirement records the exact approved backup origin and retirement
 epoch in the same transaction as epoch advance and qualified privilege
-withdrawal. It remains unusable for business writes. This does not select a target.
+withdrawal. The existing immutable `source_anchor` JSON slot contains the complete
+`PostgreSQLRestoreOrigin`: source anchor, backup UUID and plaintext native-archive
+SHA-256. Native v4 retirement requires `_origin`, obtained by the consumer from
+its authenticated, financially qualified backup. There is no DDL/checksum change
+or v5 migration; v3 retirement consumers retain their existing contract.
+
+Selection and positive restart verification compare this complete retirement
+origin with the restored target's native origin, independently of its selected
+target/provenance record. An earlier backup from the same owner/epoch cannot
+substitute for the backup qualified for retirement. A prior unbound Draft-v4
+retirement fails closed; normal startup never repairs or rebinds it. The source
+remains unusable for business writes. Retirement does not select a target.
 
 `provisionPostgreSQLRestoredRoles` consumes a genuine one-shot native empty-target
 restore receipt and `_origin` (source anchor, backup UUID, native archive SHA-256).
