@@ -1,3 +1,5 @@
+import { recoveryState, verifyQuarantineRoles } from "./PostgreSQLRecovery.js";
+import { verifyPostgreSQLTargetAdmission, type PostgreSQLSourceAuthority } from "./PostgreSQLSourceRetirement.js";
 import { createHash, randomUUID } from "node:crypto";
 import { Client } from "pg";
 import type { EntityPhysicalIdentity } from "./EntityProvider.js";
@@ -11,6 +13,7 @@ export type PostgreSQLOwnerPolicy = Readonly<{ _entity: string; _unit_write: boo
 export type PostgreSQLOwnerOptions = Readonly<{
     _connection: string; _app_id: string; _env: string; _owner_connection_string_env: string;
     _entities: readonly PostgreSQLOwnerPolicy[];
+    _restore_verification_only?:true; _restore_source?:PostgreSQLSourceAuthority;
 }>;
 declare const pauseBrand: unique symbol;
 export type PostgreSQLWritePause = Readonly<{ [pauseBrand]: true }>;
@@ -50,11 +53,11 @@ export class NativePostgreSQLOwner {
     #endpoint: readonly string[];
 
     private constructor(client: Client, host: OwnerHost, policy: Map<string, PostgreSQLOwnerPolicy>,
-        key: bigint, owner: string, epoch: string, endpoint: readonly string[]) {
+        key: bigint, owner: string, epoch: string, endpoint: readonly string[], incarnation?:string, readOnly=false) {
         this.#client = client; this.#host = host; this.#key = key;
         this.#endpoint = endpoint;
         this.policies = policy;
-        this.frame = { _store_id: host._connection._expected_store_id, _owner_id: owner, _epoch: epoch, _revoked: false };
+        this.frame = { _store_id: host._connection._expected_store_id, _owner_id: owner, _epoch: epoch, _revoked: false, ...(incarnation?{_incarnation:incarnation,_read_only:readOnly}:{}) };
         const context = Object.freeze({}) as EntityLocalUnitOwnerContext;
         contexts.set(context, this);
         this.handle = Object.freeze({ _context: context,
@@ -68,7 +71,7 @@ export class NativePostgreSQLOwner {
     }
 
     static async acquire(host: OwnerHost, options: PostgreSQLOwnerOptions): Promise<NativePostgreSQLOwner> {
-        if (host._is_closed() || host._connection._expected_schema_version !== 3 ||
+        if (host._is_closed() || ![3,4].includes(host._connection._expected_schema_version??1) ||
             !/^[A-Z][A-Z0-9_]*$/.test(options._owner_connection_string_env)) throw denied();
         const original = poolConfiguration(host._connection);
         if (original.connectionString !== host._runtime_connection_string) throw pgError("CONFIG_CONFLICT");
@@ -111,10 +114,22 @@ export class NativePostgreSQLOwner {
                 state.fsync !== "on" || state.pages !== "on" || state.synchronous !== "on" ||
                 ["rolsuper", "rolcreatedb", "rolcreaterole", "rolreplication", "rolbypassrls", "unsafe_database", "unsafe_schema", "owner_member"].some(k => state[k])) throw pgError("ROLE");
             const store = (await client.query(`SELECT store_id,schema_version,inventory_sha256 FROM ${ns("ep_store")} WHERE singleton=TRUE`)).rows;
-            if (store.length !== 1 || store[0].store_id !== config._expected_store_id || store[0].schema_version !== 3 ||
+            if (store.length !== 1 || store[0].store_id !== config._expected_store_id || store[0].schema_version !== config._expected_schema_version ||
                 store[0].inventory_sha256 !== config._expected_inventory_sha256) throw pgError("STORE_IDENTITY");
             const migrations = (await client.query(`SELECT version,checksum FROM ${ns("ep_migrations")} ORDER BY version`)).rows;
-            if (migrations.length !== 3 || migrations.some((m, i) => m.version !== i + 1 || m.checksum !== MIGRATION_CHECKSUMS[i + 1])) throw pgError("MIGRATION_MISMATCH");
+            if (migrations.length !== config._expected_schema_version || migrations.some((m, i) => m.version !== i + 1 || m.checksum !== MIGRATION_CHECKSUMS[i + 1])) throw pgError("MIGRATION_MISMATCH");
+            let incarnation:string|undefined,readOnly=false;
+            if(config._expected_schema_version===4) {
+                const state=await recoveryState(client,config._schema,config._expected_store_id);incarnation=state.instance.incarnation;
+                if(state.instance.lifecycle==="quarantined") {
+                    if(options._restore_verification_only!==true||[...policy.values()].some(p=>p._unit_write||p._ordinary_write))throw denied();
+                    await verifyQuarantineRoles(client,config,decodeURIComponent(a.username),decodeURIComponent(b.username));
+                    readOnly=true;
+                } else if(state.instance.lifecycle==="admitted") {
+                    if(options._restore_verification_only||!options._restore_source)throw denied();
+                    await verifyPostgreSQLTargetAdmission({_connection:config,_source_authority:options._restore_source});
+                } else if(state.instance.lifecycle!=="active"||options._restore_verification_only||options._restore_source)throw denied();
+            } else if(options._restore_verification_only||options._restore_source)throw denied();
             const priv = (await client.query(`SELECT a.attname,has_column_privilege(current_user,a.attrelid,a.attnum,'SELECT') AS readable,
                 has_column_privilege(current_user,a.attrelid,a.attnum,'UPDATE') AS writable FROM pg_attribute a
                 WHERE a.attrelid=to_regclass($1) AND a.attnum>0 AND NOT a.attisdropped`, [ns("ep_fence")])).rows;
@@ -137,7 +152,7 @@ export class NativePostgreSQLOwner {
             if (changed.rowCount !== 1 || failed || host._is_closed()) throw denied();
             submitted = true; await client.query("COMMIT");
             if (failed || host._is_closed()) throw denied();
-            return new NativePostgreSQLOwner(client, host, policy, key, owner, epoch, [a.hostname,a.port || "5432",a.pathname]);
+            return new NativePostgreSQLOwner(client, host, policy, key, owner, epoch, [a.hostname,a.port || "5432",a.pathname],incarnation,readOnly);
         } catch (error) {
             if (!submitted) { try { await client.query("ROLLBACK"); } catch {} }
             await client.end().catch(() => {});
@@ -146,6 +161,12 @@ export class NativePostgreSQLOwner {
     }
 
     assertOwned() { if (this.frame._revoked || this.#host._is_closed() || this.#sessionClosed) throw denied(); }
+    async verifyQuarantine() {
+        this.assertOwned();
+        const c=this.#host._connection,state=await recoveryState(this.#client,c._schema,c._expected_store_id);
+        if(state.instance.lifecycle==="quarantined")await verifyQuarantineRoles(this.#client,c,
+            decodeURIComponent(new URL(this.#host._runtime_connection_string).username),(this.#client as any).connectionParameters.user);
+    }
     matchesConnection(connection: PostgreSQLConnectionOptions) {
         const expected = this.#host._connection;
         const b = new URL(poolConfiguration(connection).connectionString!);

@@ -50,7 +50,7 @@ export class PostgreSQLEntityProvider implements EntityProvider {
         const leave = owner?.enter();
         try { return await this.#runtime.transaction(this.#identity, write, async client => {
             await verifyEntitySchema(client, this.#namespace, this.#layout);
-            if (write && this.#runtime.localUnitStore([this.#identity])._schema_version === 3) {
+            if (write && this.#runtime.localUnitStore([this.#identity])._schema_version >= 3) {
                 // P2 has no production issuer. Ordinary CRUD must not bypass a required fence.
                 const store = this.#runtime.localUnitStore([this.#identity]);
                 await verifyPostgreSQLFence(client, this.#namespace, store._id, owner?.frame);

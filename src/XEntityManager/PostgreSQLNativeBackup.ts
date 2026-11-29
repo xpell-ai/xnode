@@ -1,3 +1,4 @@
+import {RECOVERY_TABLES,RECOVERY_FUNCTIONS} from "./PostgreSQLRecovery.js";
 import fs from "node:fs";
 import { Client } from "pg";
 import { createHash } from "node:crypto";
@@ -11,12 +12,12 @@ import { postgresqlInventory, verifyEntitySchema, type PostgreSQLStoreEntity } f
 import { assertPostgreSQLPause, type PostgreSQLStoreOwner, type PostgreSQLWritePause } from "./PostgreSQLOwnership.js";
 
 export type PostgreSQLNativeSnapshot = Readonly<{
-    _store_id: string; _inventory_sha256: string; _schema_version: 3;
+    _store_id: string; _inventory_sha256: string; _schema_version: 3 | 4;
     _entities: readonly { _physical_identity: string; _logical_entity: string; _definition_sha256: string;
         _layout_sha256: string; _records: Record<string, any>[] }[];
 }>;
 export type PostgreSQLPausedStore = { _owner: PostgreSQLStoreOwner; _pause: PostgreSQLWritePause; _connection: PostgreSQLConnectionOptions };
-const restoredTargets = new WeakMap<object, string>();
+const restoredTargets = new WeakMap<object, {identity:string;_archive_sha256:string}>();
 /** Pinned pg cleanup, including a connect that has not installed end listeners. */
 function cancelNativeClient(client: Client) {
     const pinned = client as any;
@@ -31,8 +32,9 @@ const targetIdentity = (c: PostgreSQLConnectionOptions) => {
 };
 /** Internal fixed-maintenance bridge. No serialized restore receipt is authority. */
 export function consumeNativePostgreSQLRestore(receipt: object, c: PostgreSQLConnectionOptions) {
-    if (restoredTargets.get(receipt) !== targetIdentity(c)) throw pgError("RESTORE_AUTHORITY");
-    restoredTargets.delete(receipt);
+    const saved=restoredTargets.get(receipt);
+    if (saved?.identity !== targetIdentity(c)) throw pgError("RESTORE_AUTHORITY");
+    restoredTargets.delete(receipt);return {_archive_sha256:saved!._archive_sha256};
 }
 
 /** Fixed complete snapshot, with physical projection/unique/inventory validation.
@@ -41,7 +43,7 @@ export function consumeNativePostgreSQLRestore(receipt: object, c: PostgreSQLCon
 export async function inspectPostgreSQLStore(options: PostgreSQLPausedStore & { _entities: PostgreSQLStoreEntity[] }): Promise<PostgreSQLNativeSnapshot> {
     const state = assertPostgreSQLPause(options._pause, options._owner, options._connection);
     const inventory = postgresqlInventory(options._entities), c = options._connection;
-    if (inventory._sha256 !== c._expected_inventory_sha256 || c._expected_schema_version !== 3) throw pgError("SCHEMA_MISMATCH");
+    if (inventory._sha256 !== c._expected_inventory_sha256 || ![3,4].includes(c._expected_schema_version??1)) throw pgError("SCHEMA_MISMATCH");
     const client = new Client({ ...poolConfiguration(c), query_timeout: 5000 });
     client.on("error", () => {});
     let cancelled = false, connected = false, rejectLost!: (error: Error) => void;
@@ -57,12 +59,12 @@ export async function inspectPostgreSQLStore(options: PostgreSQLPausedStore & { 
             await client.query("SELECT set_config('search_path','pg_catalog',false),set_config('TimeZone','UTC',false)");
             await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
             const meta = (await client.query(`SELECT store_id,schema_version,inventory_sha256 FROM ${pgNamespace(c._schema,"ep_store")} WHERE singleton=TRUE`)).rows;
-            if (meta.length !== 1 || meta[0].store_id !== c._expected_store_id || meta[0].schema_version !== 3 || meta[0].inventory_sha256 !== inventory._sha256) throw pgError("STORE_IDENTITY");
+            if (meta.length !== 1 || meta[0].store_id !== c._expected_store_id || meta[0].schema_version !== c._expected_schema_version || meta[0].inventory_sha256 !== inventory._sha256) throw pgError("STORE_IDENTITY");
             const names = (await client.query("SELECT t.relname,t.relkind,t.relpersistence FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace WHERE n.nspname=$1 AND t.relkind IN ('r','p','f','v','m','S') ORDER BY t.relname", [c._schema])).rows;
-            const expected = ["ep_store","ep_migrations","ep_entities","ep_fence",...inventory._layouts.map(l => l._table)].sort();
+            const expected = ["ep_store","ep_migrations","ep_entities","ep_fence",...(c._expected_schema_version===4?RECOVERY_TABLES:[]),...inventory._layouts.map(l => l._table)].sort();
             if (canonicalJSON(names.map(n => n.relname)) !== canonicalJSON(expected) || names.some(n => n.relkind !== "r" || n.relpersistence !== "p")) throw pgError("SCHEMA_MISMATCH");
             const functions = (await client.query("SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1 ORDER BY p.proname", [c._schema])).rows;
-            const requiredFunctions = inventory._layouts.flatMap(l => ["g_","u_"].map(prefix => prefix + digest(l._table).slice(0,48))).sort();
+            const requiredFunctions = inventory._layouts.flatMap(l => ["g_","u_"].map(prefix => prefix + digest(l._table).slice(0,48))).concat(c._expected_schema_version===4?[...RECOVERY_FUNCTIONS]:[]).sort();
             if (canonicalJSON(functions.map(f => f.proname)) !== canonicalJSON(requiredFunctions)) throw pgError("SCHEMA_MISMATCH");
             const output: PostgreSQLNativeSnapshot["_entities"][number][] = [];
             let bytes = 0, count = 0;
@@ -98,7 +100,7 @@ export async function inspectPostgreSQLStore(options: PostgreSQLPausedStore & { 
                     _definition_sha256: layout._definition_hash, _layout_sha256: layout._layout_hash, _records: records });
             }
             await client.query("COMMIT"); await options._owner.probe(); assertPostgreSQLPause(options._pause,options._owner);
-            return { _store_id:c._expected_store_id,_inventory_sha256:inventory._sha256,_schema_version:3 as const,_entities:output };
+            return { _store_id:c._expected_store_id,_inventory_sha256:inventory._sha256,_schema_version:c._expected_schema_version as 3|4,_entities:output };
         } catch(error) { if(connected&&!cancelled)try { await client.query("ROLLBACK"); } catch {} throw sanitizedPGError(error); }
         finally { clearTimeout(timer); off(); if(cancelled||!connected)cancelNativeClient(client);else await client.end().catch(() => {}); }
     })();
@@ -148,7 +150,7 @@ async function checkReadOnlyBackupRole(c: PostgreSQLConnectionOptions, signal: A
             JOIN pg_namespace n ON n.oid=t.relnamespace WHERE n.nspname=$1 AND t.relkind='r'`,[c._schema])).rows;
         if (!tables.length || tables.some(r => !r.readable || r.owner || r.unsafe || r.writable)) throw pgError("ROLE");
         const meta = (await client.query(`SELECT store_id,schema_version,inventory_sha256 FROM ${pgNamespace(c._schema,"ep_store")} WHERE singleton=TRUE`)).rows;
-        if (meta.length !== 1 || meta[0].store_id !== c._expected_store_id || meta[0].schema_version !== 3 ||
+        if (meta.length !== 1 || meta[0].store_id !== c._expected_store_id || meta[0].schema_version !== c._expected_schema_version ||
             meta[0].inventory_sha256 !== c._expected_inventory_sha256) throw pgError("STORE_IDENTITY");
     } finally { signal.removeEventListener("abort",stop);if(signal.aborted||!connected)cancelNativeClient(client);else await client.end().catch(() => {}); }
 }
@@ -245,7 +247,7 @@ export async function restorePostgreSQLStore(options: { _connection:PostgreSQLCo
             "--dbname="+c._database],c,abort.signal,{_input:options._archive});
         if(receipt._sha256!==options._archive_sha256)throw pgError("RESTORE_AUTHORITY");
         const result=Object.freeze({...receipt,_state:"restored-pending-qualification" as const});
-        restoredTargets.set(result,targetIdentity(c)); return result;
+        restoredTargets.set(result,{identity:targetIdentity(c),_archive_sha256:options._archive_sha256}); return result;
     }catch(error){throw sanitizedPGError(error);}
     finally{clearTimeout(timer);if(abort.signal.aborted||!connected)cancelNativeClient(client);else await client.end().catch(()=>{});}
 }

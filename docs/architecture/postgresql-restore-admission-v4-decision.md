@@ -1,6 +1,7 @@
 # Issue #75 — durable restored-target selection (proposed v4)
 
-**Review Candidate — Not Approved. NO-GO remains in force.**
+**Architecture approved; implementation/qualification review pending.**
+Owner implementation approval: [7255887467](https://github.com/AimeVerse/aime-operations/issues/75#issuecomment-7255887467), followed by the owner's complete English reaffirmation in the execution conversation. The original proposal below is retained as decision provenance. Approval permits implementation/testing, not acceptance, merge or live migration.
 Accountable owner: Yehudit-Miryam. Date: 2026-11-29.
 This is the generic Xpell companion decision, not a migration implementation.
 No DDL, migration checksum, package, business record or production installation

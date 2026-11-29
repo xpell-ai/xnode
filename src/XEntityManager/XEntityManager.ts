@@ -232,7 +232,9 @@ export class XEntityManager extends XModule {
 
     /** Host bootstrap only; never an underscore operation or raw-client capability. */
     async acquirePostgreSQLStoreOwner(options: PostgreSQLOwnerOptions) {
-        if (!options || Object.keys(options).sort().join() !== "_app_id,_connection,_entities,_env,_owner_connection_string_env") throw pgError("CONFIG");
+        if (!options || ["_app_id","_connection","_entities","_env","_owner_connection_string_env"].some(k=>!Object.hasOwn(options,k)) ||
+            Object.keys(options).some(k=>!["_app_id","_connection","_entities","_env","_owner_connection_string_env","_restore_verification_only","_restore_source"].includes(k)) ||
+            options._restore_verification_only!==undefined&&options._restore_verification_only!==true) throw pgError("CONFIG");
         await this.assertPostgreSQLReady();
         const identities: EntityPhysicalIdentity[] = [], seen = new Set<string>();
         for (const policy of options._entities) {

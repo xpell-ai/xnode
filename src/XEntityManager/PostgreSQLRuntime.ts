@@ -9,7 +9,7 @@ import type { NativePostgreSQLOwner, PostgreSQLOwnerOptions } from "./PostgreSQL
 
 export type PostgreSQLConnectionOptions = {
     _connection_string_env: string; _database: string; _schema: string; _expected_store_id: string;
-    _expected_inventory_sha256: string; _expected_schema_version?: 1 | 2 | 3;
+    _expected_inventory_sha256: string; _expected_schema_version?: 1 | 2 | 3 | 4;
     _tls: { _mode: "verify" | "isolated-loopback"; _ca_file?: string };
     _pool?: { _max?: number; _max_waiting?: number };
     _timeouts?: { _acquire_ms?: number; _connect_ms?: number; _statement_ms?: number; _lock_ms?: number; _idle_transaction_ms?: number; _idle_ms?: number; _drain_ms?: number };
@@ -54,7 +54,7 @@ export function poolConfiguration(c: PostgreSQLConnectionOptions): PoolConfig {
     for (const options of [c._pool, c._timeouts]) for (const v of Object.values(options ?? {})) if (v !== undefined && (typeof v !== "number" || !Number.isFinite(v))) throw pgError("CONFIG");
     safeIdentifier(c._database); safeIdentifier(c._schema);
     if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(c._expected_store_id) || !/^[a-f0-9]{64}$/.test(c._expected_inventory_sha256)
-        || ![1, 2, 3].includes(c._expected_schema_version ?? 1) || !/^[A-Z][A-Z0-9_]*$/.test(c._connection_string_env)) throw pgError("CONFIG");
+        || ![1, 2, 3, 4].includes(c._expected_schema_version ?? 1) || !/^[A-Z][A-Z0-9_]*$/.test(c._connection_string_env)) throw pgError("CONFIG");
     const secret = process.env[c._connection_string_env];
     if (!secret) throw pgError("CONFIG");
     let url: URL;
