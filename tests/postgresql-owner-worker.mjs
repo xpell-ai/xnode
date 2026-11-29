@@ -14,4 +14,3 @@ try {
   process.send({ ok: true, epoch: owner._ownership._epoch });
 } catch (e) { process.send({ ok: false, code: e._code ?? 'E_ACTOR' }); }
 finally { await owner?.close(); await handle.close(); process.disconnect(); }
-

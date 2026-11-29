@@ -16,6 +16,16 @@ export type PostgreSQLNativeSnapshot = Readonly<{
         _layout_sha256: string; _records: Record<string, any>[] }[];
 }>;
 export type PostgreSQLPausedStore = { _owner: PostgreSQLStoreOwner; _pause: PostgreSQLWritePause; _connection: PostgreSQLConnectionOptions };
+const restoredTargets = new WeakMap<object, string>();
+const targetIdentity = (c: PostgreSQLConnectionOptions) => {
+    const u = new URL(poolConfiguration(c).connectionString!);
+    return canonicalJSON([u.hostname,u.port || "5432",c._database,c._schema,c._expected_store_id,c._expected_inventory_sha256]);
+};
+/** Internal fixed-maintenance bridge. No serialized restore receipt is authority. */
+export function consumeNativePostgreSQLRestore(receipt: object, c: PostgreSQLConnectionOptions) {
+    if (restoredTargets.get(receipt) !== targetIdentity(c)) throw pgError("RESTORE_AUTHORITY");
+    restoredTargets.delete(receipt);
+}
 
 /** Fixed complete snapshot, with physical projection/unique/inventory validation.
  * Native-only, read-only and bounded; never a caller SQL/client/query API.
@@ -218,8 +228,8 @@ export async function restorePostgreSQLStore(options: { _connection:PostgreSQLCo
         const receipt=await nativeRun(tool,["--single-transaction","--exit-on-error","--no-password","--no-owner","--no-acl",
             "--dbname="+c._database],c,abort.signal,{_input:options._archive});
         if(receipt._sha256!==options._archive_sha256)throw pgError("RESTORE_AUTHORITY");
-        return {...receipt,_state:"restored-pending-qualification" as const};
+        const result=Object.freeze({...receipt,_state:"restored-pending-qualification" as const});
+        restoredTargets.set(result,targetIdentity(c)); return result;
     }catch(error){throw sanitizedPGError(error);}
     finally{clearTimeout(timer);await client.end().catch(()=>{});}
 }
-

@@ -14,4 +14,3 @@ Implementation is WIP, not accepted or fully qualified. A material D3 source-fen
 Exact bases: Router `7696a1c113b248e3067dd4575d4e47f0f1829fd5`; Xnode `5fd5d72621932aaa6ddcb2a433bd4f053c9cf369`. Both Draft PRs target `codex/postgresql-support` in their respective repositories. The integration branches and main receive no implementation merge.
 
 Current checkpoint includes genuine native owner issuance, sealed write policy, transaction fencing, neutral ownership receipts, initial native snapshot/dump/restore primitives, and an initial Router persistence port/refactor. Native backup/restore and complete Router PostgreSQL startup/qualification are incomplete. The presence of prototype APIs is not evidence of successful qualification.
-

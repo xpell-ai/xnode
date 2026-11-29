@@ -61,8 +61,13 @@ test('separate process ownership contender cannot advance epoch or become an own
 });
 
 test('native write quiescence blocks units and generic CRUD while ownership stays held', async t => {
-  const f = await ownerFixture(t), bound = await f.bind(), pause = await f.owner.quiesce();
+  const f = await ownerFixture(t), bound = await f.bind(), prior=record();
+  const saved=await bound.commit(unit(prior));assert.equal(saved._ok,true);
+  const pause = await f.owner.quiesce();
   await f.owner.probe();
+  const readonly=await f.bind();
+  const guard=await readonly.commit(unit({_entity:'effects',_id:prior._id,_expect:saved._result._records[0]._record}));
+  assert.equal(guard._ok,true,'read-only exact-record qualification remains possible during write quiescence');
   assert.equal((await bound.commit(unit(record())))._ok, false);
   const id = randomUUID();
   assert.equal((await f.command('add', { _entity: 'keys', _data: { _id: id, key: id, amount: 1 } }))._ok, false);
@@ -142,4 +147,3 @@ test('committed result corruption under a genuine fenced owner remains uncertain
     });
   } finally { owned._backend = backend; f.manager.broadcastEntityMutation = broadcast; }
 });
-

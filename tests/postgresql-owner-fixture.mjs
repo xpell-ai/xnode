@@ -8,7 +8,7 @@ import { migratePostgreSQLStore, provisionPostgreSQLOwnerRole } from '../dist/XE
 let manager;
 export async function ownerFixture(t, input = {}) {
   const definitions = input.definitions ?? ['effects','receipts','keys','reference'].map(name => unitDefinition(name, name === 'receipts'));
-  const f = await fixture(t, definitions, { nativeOwnerRole: true });
+  const f = await fixture(t, definitions, { nativeOwnerRole: true, nativeBackupRole: input.backup === true });
   await migratePostgreSQLStore({ ...f.maintenance, _from_version: 1, _to_version: 2 });
   await migratePostgreSQLStore({ ...f.maintenance, _connection: { ...f.maintenance._connection, _expected_schema_version: 2 }, _from_version: 2, _to_version: 3 });
   const maintenance = { ...f.maintenance, _connection: { ...f.maintenance._connection, _expected_schema_version: 3 } };
@@ -28,4 +28,3 @@ export async function ownerFixture(t, input = {}) {
     _durability_contract: 'provider-neutral-v1', _owner_context: owner?._context, ...extra });
   return { ...f, config, context, handle, manager, scope, command, options, owner, bind, maintenance };
 }
-

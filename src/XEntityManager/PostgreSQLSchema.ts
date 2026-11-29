@@ -207,6 +207,7 @@ export async function initializePostgreSQLStore(options: PostgreSQLMaintenanceOp
 }
 
 /** Explicit role prerequisite only: no v3 DDL/checksum or runtime grant changes. */
+const restoredRoleProvisioning = new WeakSet<object>();
 export async function provisionPostgreSQLOwnerRole(options: PostgreSQLMaintenanceOptions & { _owner_role: string; _authorize_owner_role: true }) {
     if (options._authorize_owner_role !== true || options._connection._expected_schema_version !== 3 ||
         options._owner_role === options._runtime_role) throw pgError("ROLE");
@@ -220,6 +221,10 @@ export async function provisionPostgreSQLOwnerRole(options: PostgreSQLMaintenanc
         const store = (await client.query(`SELECT store_id,schema_version,inventory_sha256 FROM ${ns("ep_store")} WHERE singleton=TRUE`)).rows;
         if (store.length !== 1 || store[0].store_id !== c._expected_store_id || store[0].schema_version !== 3 ||
             store[0].inventory_sha256 !== inventory._sha256) throw pgError("STORE_IDENTITY");
+        const epoch=(await client.query(`SELECT epoch::text AS epoch FROM ${ns("ep_fence")} WHERE singleton FOR UPDATE`)).rows;
+        // An initialized source can never regain issuance through prerequisite repair.
+        // A separate one-shot genuine empty-target restore is the sole scoped exception.
+        if(epoch.length!==1 || epoch[0].epoch!=="0" && !restoredRoleProvisioning.has(options))throw pgError("SOURCE_RETIREMENT");
         const migrations = (await client.query(`SELECT version,checksum,description FROM ${ns("ep_migrations")} ORDER BY version`)).rows;
         if (migrations.length !== 3 || migrations.some((m, i) => m.version !== i + 1 || m.checksum !== MIGRATION_CHECKSUMS[i + 1]) ||
             migrations[2].description !== "fence-v1:" + await fingerprint(client, c._schema, "ep_fence")) throw pgError("SCHEMA_MISMATCH");
@@ -234,6 +239,70 @@ export async function provisionPostgreSQLOwnerRole(options: PostgreSQLMaintenanc
         await client.query(`GRANT UPDATE(owner_id,epoch,lock_anchor) ON ${ns("ep_fence")} TO ${role}`);
         return { _store_id: c._expected_store_id, _owner_role: options._owner_role, _schema_version: 3 as const };
     });
+}
+
+/** Explicit read-only native dump role; never called during ordinary startup. */
+export async function provisionPostgreSQLBackupRole(options: PostgreSQLMaintenanceOptions & { _backup_role:string; _authorize_backup_role:true }) {
+    if (options._authorize_backup_role !== true || options._backup_role === options._runtime_role) throw pgError("ROLE");
+    safeIdentifier(options._backup_role);
+    return maintenance(options,async client => {
+        const role=quote(options._backup_role), c=options._connection;
+        const rows=(await client.query(`SELECT rolsuper,rolcreatedb,rolcreaterole,rolreplication,rolbypassrls,
+            pg_has_role(rolname,current_user,'MEMBER') AS member FROM pg_roles WHERE rolname=$1`,[options._backup_role])).rows;
+        if(rows.length!==1 || Object.values(rows[0]).some(Boolean))throw pgError("ROLE");
+        const tables=["ep_store","ep_migrations","ep_entities","ep_fence",...postgresqlInventory(options._entities)._layouts.map(l=>l._table)];
+        for(const table of tables) {
+            const relation=pgNamespace(c._schema,table);
+            if((await client.query(`SELECT has_table_privilege($1,to_regclass($2),'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+                OR has_any_column_privilege($1,to_regclass($2),'INSERT,UPDATE') AS unsafe`,[options._backup_role,relation])).rows[0].unsafe)throw pgError("ROLE");
+        }
+        await client.query(`REVOKE CREATE,TEMPORARY ON DATABASE ${quote(c._database)} FROM ${role}; GRANT CONNECT ON DATABASE ${quote(c._database)} TO ${role}`);
+        await client.query(`GRANT USAGE ON SCHEMA ${quote(c._schema)} TO ${role}`);
+        for(const table of tables)await client.query(`GRANT SELECT ON ${pgNamespace(c._schema,table)} TO ${role}`);
+        return {_store_id:c._expected_store_id,_backup_role:options._backup_role};
+    });
+}
+
+/** Reapply reviewed grants only to a genuine, just-restored empty-target operation.
+ * It cannot issue permissions for an original retired source or deserialize authority.
+ */
+export async function provisionPostgreSQLRestoredRoles(options: PostgreSQLMaintenanceOptions & {
+    _restore:object; _owner_role:string; _backup_role:string; _authorize_restored_roles:true
+}) {
+    if(options._authorize_restored_roles!==true)throw pgError("RESTORE_AUTHORITY");
+    const {consumeNativePostgreSQLRestore}=await import("./PostgreSQLNativeBackup.js");
+    consumeNativePostgreSQLRestore(options._restore,options._connection);
+    const inventory=postgresqlInventory(options._entities), c=options._connection;
+    if(inventory._sha256!==c._expected_inventory_sha256 || c._expected_schema_version!==3)throw pgError("SCHEMA_MISMATCH");
+    await maintenance(options,async client=>{
+        const meta=(await client.query(`SELECT store_id,schema_version,inventory_sha256 FROM ${pgNamespace(c._schema,"ep_store")} WHERE singleton`)).rows;
+        const ledger=(await client.query(`SELECT version,checksum,description FROM ${pgNamespace(c._schema,"ep_migrations")} ORDER BY version`)).rows;
+        if(meta.length!==1||meta[0].store_id!==c._expected_store_id||meta[0].schema_version!==3||meta[0].inventory_sha256!==inventory._sha256||
+            ledger.length!==3||ledger.some((r,i)=>r.version!==i+1||r.checksum!==MIGRATION_CHECKSUMS[i+1])||
+            ledger[2].description!=="fence-v1:"+await fingerprint(client,c._schema,"ep_fence"))throw pgError("SCHEMA_MISMATCH");
+        const role=quote(options._runtime_role);
+        const r=(await client.query(`SELECT rolsuper,rolcreatedb,rolcreaterole,rolreplication,rolbypassrls,
+            pg_has_role(rolname,current_user,'MEMBER') AS member FROM pg_roles WHERE rolname=$1`,[options._runtime_role])).rows;
+        if(r.length!==1||Object.values(r[0]).some(Boolean))throw pgError("ROLE");
+        await client.query(`REVOKE CREATE,TEMPORARY ON DATABASE ${quote(c._database)} FROM PUBLIC,${role}; GRANT CONNECT ON DATABASE ${quote(c._database)} TO ${role}`);
+        await client.query(`REVOKE ALL ON SCHEMA ${quote(c._schema)} FROM PUBLIC`);
+        await client.query(`REVOKE ALL ON ALL FUNCTIONS IN SCHEMA ${quote(c._schema)} FROM PUBLIC; GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA ${quote(c._schema)} TO ${role}`);
+        await client.query(`GRANT USAGE ON SCHEMA ${quote(c._schema)} TO ${role}`);
+        for(const table of ["ep_store","ep_migrations","ep_entities","ep_fence"])await client.query(`GRANT SELECT ON ${pgNamespace(c._schema,table)} TO ${role}`);
+        await client.query(`GRANT UPDATE(lock_anchor) ON ${pgNamespace(c._schema,"ep_fence")} TO ${role}`);
+        for(const l of inventory._layouts) {
+            const m=(await client.query(`SELECT * FROM ${pgNamespace(c._schema,"ep_entities")} WHERE identity_hash=$1`,[digest(l._identity)])).rows;
+            if(m.length!==1||m[0].physical_identity!==l._identity||m[0].definition_sha256!==l._definition_hash||
+                m[0].layout_sha256!==l._layout_hash||m[0].table_name!==l._table||m[0].ddl_sha256!==await fingerprint(client,c._schema,l._table)||
+                m[0].ddl_plan_sha256!==digest(canonicalJSON(recordDDL(c._schema,l))))throw pgError("SCHEMA_MISMATCH");
+            await client.query(`GRANT SELECT,INSERT${l._append_only ? "" : ",UPDATE,DELETE"} ON ${pgNamespace(c._schema,l._table)} TO ${role}`);
+        }
+    });
+    const ownerOptions={...options,_authorize_owner_role:true as const};
+    restoredRoleProvisioning.add(ownerOptions);
+    try{await provisionPostgreSQLOwnerRole(ownerOptions);}finally{restoredRoleProvisioning.delete(ownerOptions);}
+    await provisionPostgreSQLBackupRole({...options,_authorize_backup_role:true});
+    return {_store_id:c._expected_store_id,_state:"roles-provisioned-pending-qualification" as const};
 }
 
 type PostgreSQLMigrationResult<V extends 2 | 3> = { _store_id: string; _schema_version: V; _inventory_sha256: string };

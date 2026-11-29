@@ -33,6 +33,7 @@ export async function fixture(t, definitions = [simpleDefinition()], options = {
   if (actual.path !== cluster || actual.version !== '170012') { await admin.end(); assert.fail('Refusing non-qualified disposable PostgreSQL cluster'); }
   const suffix = randomUUID().replaceAll('-', '').slice(0, 16), db = 'ep73_' + suffix, owner = 'ep73_m_' + suffix, role = 'ep73_r_' + suffix;
   const password = randomUUID().replaceAll('-', ''), ownerEnv = 'XPELL_PG73_M_' + suffix.toUpperCase(), runtimeEnv = 'XPELL_PG73_R_' + suffix.toUpperCase();
+  const backupRole=options.nativeBackupRole?'ep75_b_'+suffix:undefined, backupEnv=backupRole?'XPELL_PG75_B_'+suffix.toUpperCase():undefined;
   const leaseRole = options.nativeOwnerRole ? 'ep75_o_' + suffix : undefined, leaseEnv = leaseRole ? 'XPELL_PG75_O_' + suffix.toUpperCase() : undefined;
   assert.equal(process.env[ownerEnv], undefined); assert.equal(process.env[runtimeEnv], undefined);
   const runtimes = new Set(), clients = new Set(); let created = false;
@@ -40,17 +41,19 @@ export async function fixture(t, definitions = [simpleDefinition()], options = {
     await Promise.allSettled([...runtimes].map(r => r.close()));
     await Promise.allSettled([...clients].map(c => c.end()));
     if (created) await admin.query(`DROP DATABASE "${db}" WITH (FORCE)`);
-    for (const name of [role, ...(leaseRole ? [leaseRole] : []), owner]) await admin.query(`DROP ROLE IF EXISTS "${name}"`);
+    for (const name of [role, ...(leaseRole ? [leaseRole] : []), ...(backupRole ? [backupRole] : []), owner]) await admin.query(`DROP ROLE IF EXISTS "${name}"`);
     await admin.end(); delete process.env[ownerEnv]; delete process.env[runtimeEnv];
-    if (leaseEnv) delete process.env[leaseEnv];
+    if (leaseEnv) delete process.env[leaseEnv]; if(backupEnv)delete process.env[backupEnv];
   });
   await admin.query(`CREATE ROLE "${owner}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${password}'`);
   await admin.query(`CREATE ROLE "${role}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${password}'`);
   if (leaseRole) await admin.query(`CREATE ROLE "${leaseRole}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${password}'`);
+  if(backupRole)await admin.query(`CREATE ROLE "${backupRole}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${password}'`);
   await admin.query(`CREATE DATABASE "${db}" OWNER "${owner}" TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C'`); created = true;
   process.env[ownerEnv] = `postgresql://${owner}:${password}@127.0.0.1:${port}/${db}`;
   process.env[runtimeEnv] = `postgresql://${role}:${password}@127.0.0.1:${port}/${db}`;
   if (leaseEnv) { assert.equal(process.env[leaseEnv], undefined); process.env[leaseEnv] = `postgresql://${leaseRole}:${password}@127.0.0.1:${port}/${db}`; }
+  if(backupEnv)process.env[backupEnv]=`postgresql://${backupRole}:${password}@127.0.0.1:${port}/${db}`;
   const entities = definitions.map((d, i) => ({ _definition: d, _physical_identity: scopeIdentity(d, options.entityScopes?.[i] ?? options.scope) }));
   const inventory = postgresqlInventory(entities);
   const connection = { _connection_string_env: runtimeEnv, _database: db, _schema: 'xpell73', _expected_store_id: randomUUID(),
@@ -70,6 +73,6 @@ export async function fixture(t, definitions = [simpleDefinition()], options = {
     const c = new Client({ connectionString: process.env[kind === 'owner' ? ownerEnv : runtimeEnv], ssl: false, connectionTimeoutMillis: 5000, query_timeout: 10000 });
     c.on('error', () => {}); await c.connect(); clients.add(c); return c;
   }
-  return { admin, db, role, owner, password, ownerEnv, runtimeEnv, leaseRole, leaseEnv, entities, inventory, connection, maintenance, runtimeOptions,
+  return { admin, db, role, owner, password, ownerEnv, runtimeEnv, leaseRole, leaseEnv, backupRole, backupEnv, entities, inventory, connection, maintenance, runtimeOptions,
     runtime, handle, context, make, client, definitions };
 }

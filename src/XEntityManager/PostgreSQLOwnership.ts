@@ -157,16 +157,16 @@ export class NativePostgreSQLOwner {
         this.assertOwned(); this.#jobs.add(job);
         job.then(() => this.#jobs.delete(job), () => this.#jobs.delete(job));
     }
-    check(runtime: object, identities: readonly EntityPhysicalIdentity[], writes: readonly string[] = []) {
+    check(runtime: object, identities: readonly EntityPhysicalIdentity[], writes: readonly string[] = [], binding = false) {
         this.assertOwned();
-        if (this.#paused || runtime !== this.#host._runtime || identities.some(i => !this.policies.has(i._physical_identity)) ||
+        if (this.#paused && !binding && writes.length > 0 || runtime !== this.#host._runtime || identities.some(i => !this.policies.has(i._physical_identity)) ||
             writes.some(name => !identities.some(i => i._logical_entity_id === name && this.policies.get(i._physical_identity)?._unit_write))) throw denied();
     }
     ordinary(identity: EntityPhysicalIdentity) {
         this.assertOwned();
         if (this.#paused || !this.policies.get(identity._physical_identity)?._ordinary_write) throw denied();
     }
-    enter() { this.assertOwned(); if (this.#paused) throw denied(); this.#active++; return () => {
+    enter(write = true) { this.assertOwned(); if (this.#paused && write) throw denied(); this.#active++; return () => {
         if (--this.#active === 0) for (const resolve of [...this.#drained]) resolve();
     }; }
     finalCheck() { this.assertOwned(); if (this.#paused) throw denied(); }
@@ -230,11 +230,11 @@ export class NativePostgreSQLOwner {
 }
 
 export function resolvePostgreSQLOwner(context: EntityLocalUnitOwnerContext | undefined, runtime: object,
-    identities: readonly EntityPhysicalIdentity[], writes: readonly string[] = []) {
+    identities: readonly EntityPhysicalIdentity[], writes: readonly string[] = [], binding = false) {
     if (!context) return undefined;
     const owner = contexts.get(context);
     if (!owner) throw denied();
-    owner.check(runtime, identities, writes); return owner;
+    owner.check(runtime, identities, writes, binding); return owner;
 }
 export function assertPostgreSQLPause(token: PostgreSQLWritePause, owner: PostgreSQLStoreOwner, connection?: PostgreSQLConnectionOptions) {
     const state = pauses.get(token);
@@ -243,4 +243,3 @@ export function assertPostgreSQLPause(token: PostgreSQLWritePause, owner: Postgr
     if (connection) state.matchesConnection(connection);
     return state;
 }
-

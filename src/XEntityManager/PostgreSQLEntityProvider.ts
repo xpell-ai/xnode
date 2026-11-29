@@ -82,7 +82,7 @@ export class PostgreSQLEntityProvider implements EntityProvider {
     static localUnitOwnership(providers: ReadonlyMap<string, PostgreSQLEntityProvider>, o: LocalUnitExecution) {
         const { first } = this.localUnitState(providers);
         const identities = [...providers.values()].map(p => p.#identity);
-        const owner = resolvePostgreSQLOwner(o._owner_context, first.#runtime, identities, o._write_entities);
+        const owner = resolvePostgreSQLOwner(o._owner_context, first.#runtime, identities, o._write_entities, true);
         return owner?.handle._ownership ?? { _mode: "unfenced" as const };
     }
     static async commitLocalUnit(providers: ReadonlyMap<string, PostgreSQLEntityProvider>, unit: EntityLocalUnit, o: LocalUnitExecution) {
@@ -97,7 +97,7 @@ export class PostgreSQLEntityProvider implements EntityProvider {
         const prepared = await preparePostgreSQLUnit(entities, unit, execution);
         revalidate(); o._fault?.("after_prepare");
         let finalize: (() => void) | undefined;
-        const leave = owner?.enter();
+        const leave = owner?.enter(writes.length > 0);
         try { return await first.#runtime.transaction(first.#identity, true, async client => {
             const result = await executePostgreSQLUnit(client, entities, prepared, store, execution, owner?.frame);
             finalize = result._finalize;
