@@ -69,6 +69,9 @@ proof under explicit target maintenance, rechecks it and the complete inventory,
 then atomically grants the qualified business permissions and changes the
 target lifecycle to `admitted`. Selection and activation are separate database
 transactions: interruptions can leave zero writers, never a second writer.
+The proof also binds the configured runtime role observed through the genuine
+target owner. Activation cannot grant another role; it verifies the runtime's
+exact fence-column privilege contract before any business grant.
 
 A lost selection or activation COMMIT reply is uncertain. Read durable state,
 verify the exact same target and continue only through the explicit protocol;

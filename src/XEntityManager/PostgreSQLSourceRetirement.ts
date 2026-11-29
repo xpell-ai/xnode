@@ -21,7 +21,7 @@ const proofs = new WeakMap<object, Verification>();
 declare const admissionBrand:unique symbol;
 export type PostgreSQLTargetAdmission=Readonly<{[admissionBrand]:true}>;
 type TargetVerification={_connection:PostgreSQLConnectionOptions;_source_authority:PostgreSQLSourceAuthority};
-const admissions=new WeakMap<object,TargetVerification & {_target:Awaited<ReturnType<typeof physicalTarget>>}>();
+const admissions=new WeakMap<object,TargetVerification & {_target:Awaited<ReturnType<typeof physicalTarget>>;_runtime_role:string}>();
 const denied = () => pgError("SOURCE_RETIREMENT");
 const ns = (c: PostgreSQLConnectionOptions, name: string) => pgNamespace(c._schema, name);
 
@@ -247,16 +247,18 @@ export async function verifyPostgreSQLTargetAdmission(options:TargetVerification
         if(state.instance.lifecycle!=="retired"||state.admission.source_anchor!==canonicalJSON(observed.origin._source)||
             state.admission.selected_target!==canonicalJSON(observed.target)||state.admission.selection_provenance!==canonicalJSON(observed.origin))throw pgError("RESTORE_ADMISSION");
         const proof=Object.freeze({}) as PostgreSQLTargetAdmission;
-        admissions.set(proof,{_connection:structuredClone(options._connection),_source_authority:structuredClone(authority),_target:observed.target});
+        admissions.set(proof,{_connection:structuredClone(options._connection),_source_authority:structuredClone(authority),_target:observed.target,
+            _runtime_role:decodeURIComponent(new URL(poolConfiguration(options._connection).connectionString!).username)});
         return proof;
     } finally {await client.end().catch(()=>{});}
 }
 
 /** Provider/maintenance-only capability check. Not a serialized/caller-issued assertion. */
-export async function assertNativeTargetAdmission(proof:object,c:PostgreSQLConnectionOptions) {
+export async function assertNativeTargetAdmission(proof:object,c:PostgreSQLConnectionOptions,runtimeRole?:string) {
     const state=admissions.get(proof);
     if(!state||endpoint(state._connection)!==endpoint(c)||state._connection._expected_store_id!==c._expected_store_id||
         state._connection._expected_inventory_sha256!==c._expected_inventory_sha256)throw pgError("RESTORE_ADMISSION");
+    if(runtimeRole!==undefined&&state._runtime_role!==runtimeRole)throw pgError("ROLE");
     const observed=await observedRestore(c);
     if(canonicalJSON(observed.target)!==canonicalJSON(state._target))throw pgError("RESTORE_ADMISSION");
     await verifyPostgreSQLTargetAdmission({...state,_connection:c});
@@ -269,6 +271,7 @@ export async function selectPostgreSQLRestoreTarget(options:Verification & {
 }):Promise<PostgreSQLTargetAdmission> {
     if(options._authorize_target_selection!==true||options._connection._expected_schema_version!==4)throw pgError("RESTORE_AUTHORITY");
     const targetState=assertPostgreSQLPause(options._target_pause,options._target_owner,options._target_connection);
+    if(decodeURIComponent(new URL(poolConfiguration(options._target_connection).connectionString!).username)!==targetState.runtimeRole())throw pgError("ROLE");
     await targetState.verifyQuarantine();
     const observed=await observedRestore(options._target_connection);
     if(canonicalJSON(observed.origin._source)!==canonicalJSON(options._source))throw pgError("RESTORE_ADMISSION");

@@ -454,11 +454,11 @@ export async function admitPostgreSQLRestoredTarget(options: PostgreSQLMaintenan
     safeIdentifier(options._runtime_role);
     if(postgresqlInventory(options._entities)._sha256!==options._connection._expected_inventory_sha256)throw pgError("SCHEMA_MISMATCH");
     const {assertNativeTargetAdmission}=await import("./PostgreSQLSourceRetirement.js");
-    await assertNativeTargetAdmission(options._admission,options._connection);
+    await assertNativeTargetAdmission(options._admission,options._connection,options._runtime_role);
     return maintenance(options,async client=>{
         const c=options._connection,ns=(n:string)=>pgNamespace(c._schema,n);
         await client.query(`SELECT singleton FROM ${ns("ep_fence")} WHERE singleton FOR UPDATE`);
-        await assertNativeTargetAdmission(options._admission,c);
+        await assertNativeTargetAdmission(options._admission,c,options._runtime_role);
         const state=await recoveryState(client,c._schema,c._expected_store_id);
         if(!["quarantined","admitted"].includes(state.instance.lifecycle))throw pgError("RESTORE_ADMISSION");
         const role=(await client.query(`SELECT r.rolsuper,r.rolcreatedb,r.rolcreaterole,r.rolreplication,r.rolbypassrls,
@@ -466,6 +466,10 @@ export async function admitPostgreSQLRestoredTarget(options: PostgreSQLMaintenan
             has_database_privilege(r.oid,current_database(),'CREATE,TEMP') AS dbcreate,has_schema_privilege(r.oid,$2,'CREATE') AS ddl
             FROM pg_roles r WHERE rolname=$1`,[options._runtime_role,c._schema])).rows;
         if(role.length!==1||Object.values(role[0]).some(Boolean))throw pgError("ROLE");
+        const fencePrivileges=(await client.query(`SELECT a.attname,has_column_privilege($1,a.attrelid,a.attnum,'SELECT') AS readable,
+            has_column_privilege($1,a.attrelid,a.attnum,'UPDATE') AS writable FROM pg_attribute a
+            WHERE a.attrelid=to_regclass($2) AND a.attnum>0 AND NOT a.attisdropped`,[options._runtime_role,ns("ep_fence")])).rows;
+        if(fencePrivileges.length!==6||fencePrivileges.some(p=>!p.readable||p.writable!==(p.attname==="lock_anchor")))throw pgError("ROLE");
         if(state.instance.lifecycle==="quarantined") {
             for(const l of postgresqlInventory(options._entities)._layouts) {
                 const m=(await client.query(`SELECT * FROM ${ns("ep_entities")} WHERE identity_hash=$1`,[digest(l._identity)])).rows[0];

@@ -147,3 +147,10 @@ test('v4 uncertain migration stays uncertain when the old ownership session is a
  try{await assert.rejects(()=>migratePostgreSQLStore(input),e=>e._code==='E_ENTITY_POSTGRESQL_WRITE_UNCERTAIN');}finally{Client.prototype.query=original;}
  assert.equal(lost,true);assert.equal((await (await f.client('owner')).query('SELECT schema_version FROM xpell73.ep_store')).rows[0].schema_version,4);
 });
+
+test('v4 target admission cannot grant business writes to a different runtime role',async t=>{
+ const s=await source(t),a=await target(t,s);await s.retire();const proof=await selectPostgreSQLRestoreTarget(a.selection);
+ await assert.rejects(()=>admitPostgreSQLRestoredTarget({...a.maintenance,_runtime_role:a.backupRole,_admission:proof,_authorize_target_admission:true}),e=>e._code==='E_ENTITY_POSTGRESQL_ROLE');
+ const c=await a.client('owner');assert.equal((await c.query('SELECT lifecycle FROM xpell73.ep_store_instance')).rows[0].lifecycle,'quarantined');
+ await admitPostgreSQLRestoredTarget({...a.maintenance,_admission:proof,_authorize_target_admission:true});
+});

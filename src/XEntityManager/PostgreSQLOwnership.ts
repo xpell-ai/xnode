@@ -161,6 +161,7 @@ export class NativePostgreSQLOwner {
     }
 
     assertOwned() { if (this.frame._revoked || this.#host._is_closed() || this.#sessionClosed) throw denied(); }
+    runtimeRole() { return decodeURIComponent(new URL(this.#host._runtime_connection_string).username); }
     async verifyQuarantine() {
         this.assertOwned();
         const c=this.#host._connection,state=await recoveryState(this.#client,c._schema,c._expected_store_id);
