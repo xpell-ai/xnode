@@ -332,6 +332,8 @@ export type XWebSettings = {
   "http-port": number;
   "enable-ssl": boolean;
   "enable-wormhole": boolean;
+  /** Requests per minute for the opt-in GET /oauth/authorize guard. Defaults to 12. */
+  "oauth-authorize-requests-per-minute"?: number;
   "xapp-cors-origins": string[];
   "xapp-cors-allow-credentials": boolean;
   "ssl-settings": {
@@ -446,6 +448,7 @@ export class XWebServer {
     const form = express.urlencoded({ extended: false, limit: XWEB_JSON_BODY_LIMIT });
     const admission = this._oauth_mcp_admission;
     if (admission) {
+      admission.configureAuthorizeRateLimit(this._web_settings["oauth-authorize-requests-per-minute"]);
       this._app.use(admission.admit);
       this._app.use((request, response, next) => admission.handles(request) ? next() : json(request, response, next));
       this._app.use((request, response, next) => admission.handles(request) ? next() : form(request, response, next));
