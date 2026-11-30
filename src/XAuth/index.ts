@@ -33,6 +33,7 @@ export {
   revokeXAuthOAuthToken,
   resolveXAuthOAuthClient,
   toOAuthRedirect,
+  withActiveXAuthOAuthGrant,
   type XAuthOAuthAuthorizeRequest,
   type XAuthOAuthAuthorizationCodeRecord,
   type XAuthOAuthPendingRequest,
