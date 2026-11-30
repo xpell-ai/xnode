@@ -47,6 +47,7 @@ function reject(response: Response, status: number, retryAfter?: number): void {
 /** Protects one host's opt-in OAuth issuer and MCP resource. No client headers identify buckets. */
 export class OAuthMCPAdmission {
   private readonly routes: Map<string, Route>;
+  private readonly authorize = bucket(12, 2);
   private readonly leases = new WeakMap<Request, Lease>();
   private readonly json = express.json({ limit: JSON_LIMIT, inflate: false });
   private readonly form = express.urlencoded({ limit: FORM_LIMIT, extended: false, inflate: false, parameterLimit: 16 });
@@ -62,7 +63,7 @@ export class OAuthMCPAdmission {
     // Token exchange and revocation share XAuth's serialized grant queue.
     const grants = post(bucket(12, 2));
     this.routes = new Map([
-      [XAUTH_OAUTH_AUTHORIZATION_ENDPOINT, get(bucket(12, 2))],
+      [XAUTH_OAUTH_AUTHORIZATION_ENDPOINT, get(this.authorize)],
       ["/oauth/login", post(bucket(12, 1))],
       ["/oauth/authorize/consent", post(bucket(12, 2))],
       [XAUTH_OAUTH_TOKEN_ENDPOINT, grants],
@@ -71,6 +72,12 @@ export class OAuthMCPAdmission {
       [getXpellMCPProtectedResourceMetadataPath(mcpPath), discovery],
       [mcpPath, { ...post(bucket(120, 4)), json: true }],
     ]);
+  }
+
+  configureAuthorizeRateLimit(limit: unknown): void {
+    if (typeof limit === "number" && Number.isSafeInteger(limit) && limit > 0) {
+      this.authorize.limit = limit;
+    }
   }
 
   readonly admit: RequestHandler = (request, response, next) => {

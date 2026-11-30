@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import test from "node:test";
 import express from "express";
 
+import { Settings, XWebServer } from "../dist/index.js";
 import { OAuthMCPAdmission, OAUTH_MCP_MAX_PENDING } from "../dist/XServer/OAuthMCPAdmission.js";
 import { createXAuthOAuthPendingRequest, deleteXAuthOAuthPendingRequest } from "../dist/XAuth/XAuthOAuth.js";
 
@@ -39,6 +43,48 @@ async function fixture(t, { protectedRoutes = true, work } = {}) {
   const post = (path, body, init = {}) => fetch(base + path, { method: "POST", body, ...init });
   return { get, post, requests };
 }
+
+test("XSettings changes only the authorize request rate for opt-in XWeb hosts", async (t) => {
+  for (const [value, limit] of [[undefined, 12], [0, 12], [60, 60]]) {
+    await t.test(`configured ${value ?? "default"} admits ${limit} authorize requests`, async (t) => {
+      const folder = await mkdtemp(path.join(tmpdir(), "xnode-oauth-rate-"));
+      const web = new XWebServer();
+      web.protectOAuthMCP("/pulse-mcp");
+      Settings.init(folder);
+      t.after(async () => {
+        await web.stop();
+        Settings.close();
+        await rm(folder, { recursive: true, force: true });
+      });
+      web.onSetup(folder);
+      Settings.set("xweb", { ...Settings.get("xweb"), "listen-host": "127.0.0.1",
+        "http-port": 0, "enable-wormhole": false, "oauth-authorize-requests-per-minute": value });
+      // Use file readback before XWeb.load, as XNode does at startup.
+      assert.equal(Settings.load(path.join(folder, "settings", "server-settings.json")), true);
+      web.load();
+      await web.start();
+      const server = web._web_server;
+      if (!server.listening) await once(server, "listening");
+      const origin = `http://127.0.0.1:${server.address().port}`;
+      for (let request = 0; request < limit; request++) {
+        const response = await fetch(origin + "/oauth/authorize");
+        assert.equal(response.status, 400); // Deliberately incomplete. No client metadata lookup.
+        await response.arrayBuffer();
+      }
+      const denied = await fetch(origin + "/oauth/authorize");
+      assert.equal(denied.status, 429);
+      assert.ok(Number(denied.headers.get("retry-after")) > 0);
+      await denied.arrayBuffer();
+      for (let request = 0; request <= 12; request++) {
+        const login = await fetch(origin + "/oauth/login", {
+          method: "POST", body: new URLSearchParams({ request_id: "synthetic" }),
+        });
+        assert.equal(login.status, request < 12 ? 400 : 429);
+        await login.arrayBuffer();
+      }
+    });
+  }
+});
 
 test("only exact paths and methods are admitted; protected body sizes and encodings are bounded", async (t) => {
   const { get, post, requests } = await fixture(t);
