@@ -199,10 +199,17 @@ export async function resolveXAuthOAuthClient(
   };
 }
 
-export function createXAuthOAuthPendingRequest(
-  request: XAuthOAuthAuthorizeRequest,
-): XAuthOAuthPendingRequest {
+export function hasXAuthOAuthPendingCapacity(maximum: number): boolean {
   cleanupOAuthStores();
+  return pending_requests.size < maximum;
+}
+
+export function createXAuthOAuthPendingRequest(
+  request: XAuthOAuthAuthorizeRequest, maximum = Infinity,
+): XAuthOAuthPendingRequest {
+  if (!hasXAuthOAuthPendingCapacity(maximum)) {
+    throw new XAuthOAuthError("temporarily_unavailable", "OAuth is temporarily unavailable.", 429);
+  }
   const request_id = randomBase64Url(32);
   const pending = {
     ...request,
