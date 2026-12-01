@@ -4,7 +4,7 @@ import type { PoolClient } from "pg";
 import { assertEntityLocalUnitHashCreateInput, assertLocalUnitPhysicalTargets, localUnitCanonical, localUnitError, resolveLocalUnitHashPolicy,
     validateLocalUnit, type EntityLocalUnit } from "./EntityLocalUnit.js";
 import type { LocalUnitExecution, LocalUnitResult } from "./EntityLocalUnitBackend.js";
-import { normalizeScalar, projected, quote, sqliteStringKey, type PGLayout } from "./PostgreSQLValues.js";
+import { normalizeScalar, projected, quote, sqliteStringKey, decodeRecord, recordColumns, recordValues, recordSelect, type PGLayout } from "./PostgreSQLValues.js";
 import { whereSQL } from "./PostgreSQLQuery.js";
 import { verifyEntitySchema, verifyPostgreSQLFence } from "./PostgreSQLSchema.js";
 
@@ -93,9 +93,9 @@ export async function executePostgreSQLUnit(client: PoolClient, entities: Readon
         // Accepted append-only roles deliberately have SELECT/INSERT but no UPDATE.
         // Those records cannot change under qualified writers; SSI covers absence.
         // Mutable targets/guards take row locks in the same deterministic order.
-        const result = (await client.query(`SELECT _row_key,_json FROM ${e._namespace(e._layout._table)}${where._sql}${e._layout._append_only || fence?._read_only ? "" : " FOR UPDATE"}`, where._values)).rows;
+        const result = (await client.query(`SELECT ${recordSelect(e._layout)} FROM ${e._namespace(e._layout._table)}${where._sql}${e._layout._append_only || fence?._read_only ? "" : " FOR UPDATE"}`, where._values)).rows;
         if (result.length > 1) throw localUnitError("E_ENTITY_LOCAL_UNIT_CONFLICT");
-        rows[i] = result.length ? { _row_key: result[0]._row_key, _record: JSON.parse(result[0]._json) } : { _record: null };
+        rows[i] = result.length ? { _row_key: result[0][e._layout._row_key], _record: decodeRecord(e._layout, result[0]) } : { _record: null };
         if (rows[i]._record !== null && rows[i]._record._id !== op._id) throw localUnitError("E_ENTITY_LOCAL_UNIT_SCHEMA");
         if (Object.hasOwn(op, "_expect") && localUnitCanonical(op._expect) !== localUnitCanonical(rows[i]._record)) throw localUnitError("E_ENTITY_LOCAL_UNIT_CONFLICT");
         o._fault?.(`after_lock_${++locked}`);
@@ -121,11 +121,11 @@ export async function executePostgreSQLUnit(client: PoolClient, entities: Readon
         const stamp = new Date(now).toISOString();
         const record = op._create ? { ...value, _created_at: stamp, _updated_at: stamp }
             : { ...rows[i]._record, ...value, _updated_at: stamp };
-        const columns = ["_json", ...e._layout._fields.map(f => f._column)];
-        const params = [JSON.stringify(record), ...e._layout._fields.map(f => projected(f, record[f._name]))];
+        const columns = recordColumns(e._layout);
+        const params = recordValues(e._layout, record);
         const result = op._create
-            ? await client.query(`INSERT INTO ${e._namespace(e._layout._table)} (${["_row_key", ...columns].map(quote).join(",")}) VALUES (${Array.from({ length: params.length + 1 }, (_, j) => `$${j + 1}`).join(",")})`, [randomUUID(), ...params])
-            : await client.query(`UPDATE ${e._namespace(e._layout._table)} SET ${columns.map((c, j) => `${quote(c)}=$${j + 1}`).join(",")} WHERE _row_key=$${params.length + 1}`, [...params, rows[i]._row_key]);
+            ? await client.query(`INSERT INTO ${e._namespace(e._layout._table)} (${[e._layout._row_key, ...columns].map(quote).join(",")}) VALUES (${Array.from({ length: params.length + 1 }, (_, j) => `$${j + 1}`).join(",")})`, [randomUUID(), ...params])
+            : await client.query(`UPDATE ${e._namespace(e._layout._table)} SET ${columns.map((c, j) => `${quote(c)}=$${j + 1}`).join(",")} WHERE ${quote(e._layout._row_key)}=$${params.length + 1}`, [...params, rows[i]._row_key]);
         if (result.rowCount !== 1) throw localUnitError("E_ENTITY_LOCAL_UNIT_CONFLICT");
         records.push({ _entity: op._entity, _record: record });
         changed.push({ _entity: op._entity, _record: record, _event: op._create ? "xdb:create" : "xdb:update" });

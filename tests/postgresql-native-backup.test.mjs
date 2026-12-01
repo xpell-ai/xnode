@@ -54,8 +54,8 @@ test('real pg_dump/pg_restore preserve full records and schema; one-shot role pr
   await assert.rejects(()=>provisionPostgreSQLRestoredRoles(roles));
   for(const d of f.definitions){const p=target.make(d);await p.init();}
   const c=await target.client();const table=f.inventory._layouts.find(l=>l._definition._id==='effects')._table;
-  const saved=(await c.query(`SELECT _json FROM xpell73."${table}" WHERE _json::jsonb->>'_id'=$1`,[id])).rows;
-  assert.equal(JSON.parse(saved[0]._json).amount,17);assert.equal(before._entities.find(e=>e._logical_entity==='effects')._records[0]._id,id);
+  const saved=(await c.query(`SELECT amount FROM xpell73."${table}" WHERE "_id"=$1`,[id])).rows;
+  assert.equal(saved[0].amount,17);assert.equal(before._entities.find(e=>e._logical_entity==='effects')._records[0]._id,id);
   const proof=await retirePostgreSQLSource({_connection:connection,_runtime_role:f.role,_owner_role:f.leaseRole,
     _source:source,_owner:f.owner,_pause:pause,_authorize_source_retirement:true});
   await assertPostgreSQLSourceRetired(proof,source);

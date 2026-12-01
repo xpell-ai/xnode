@@ -4,7 +4,7 @@ import type { EntityLocalUnitStoreIdentity } from "./EntityLocalUnit.js";
 import { Pool, type PoolClient, type PoolConfig } from "pg";
 import type { EntityPhysicalIdentity, EntityStorageScope } from "./EntityProvider.js";
 import { resolve_entity_scope_identity } from "./EntityScope.js";
-import { canonicalJSON, definitionDigest, digest, pgError, quote } from "./PostgreSQLValues.js";
+import { canonicalJSON, definitionDigest, digest, pgError, quote, physicalTableNames } from "./PostgreSQLValues.js";
 import type { NativePostgreSQLOwner, PostgreSQLOwnerOptions } from "./PostgreSQLOwnership.js";
 
 export type PostgreSQLConnectionOptions = {
@@ -213,6 +213,16 @@ export class PostgreSQLRuntime {
         return "postgresql" as const;
     }
 
+    /** Same complete, normalized store inventory as explicit initialization. */
+    physicalTable(identity: EntityPhysicalIdentity) {
+        const entry = this.#entry(identity);
+        const ids = [...this.#placements].filter(([, p]) => p.entry === entry).map(([, p]) => p.policy)
+            .flatMap(p => p._entities.map(entity => resolve_entity_scope_identity({ _provider: "postgresql", _app_id: p._app_id,
+                _env: p._env, _storage_scope: p._scope ?? "app", _entity_id: entity })));
+        const unique = [...new Map(ids.map(id => [id._physical_identity, id])).values()];
+        const name = physicalTableNames(unique).get(identity._physical_identity);
+        if (!name) throw pgError("PLACEMENT"); return name;
+    }
     namespace(identity: EntityPhysicalIdentity, table: string) { return pgNamespace(this.#entry(identity).config._schema, table); }
     /** Internal identity metadata only. No configuration, credentials, or SQL handles escape. */
     localUnitStore(identities: readonly EntityPhysicalIdentity[]): Extract<EntityLocalUnitStoreIdentity, { _kind: "postgresql-store-v1" }> {

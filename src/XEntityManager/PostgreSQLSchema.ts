@@ -4,7 +4,7 @@ import { assertPostgreSQLPause, type PostgreSQLStoreOwner, type PostgreSQLWriteP
 import type { PostgreSQLRestoreOrigin } from "./PostgreSQLSourceRetirement.js";
 import { Pool, type PoolClient } from "pg";
 import type { EntityPhysicalIdentity } from "./EntityProvider.js";
-import { canonicalJSON, digest, layoutFor, literal, pgError, quote, type PGLayout } from "./PostgreSQLValues.js";
+import { canonicalJSON, digest, layoutFor, physicalTableNames, literal, pgError, quote, normalizeScalar, projected, type PGLayout } from "./PostgreSQLValues.js";
 import { pgNamespace, poolConfiguration, sanitizedPGError, safeIdentifier, type PostgreSQLConnectionOptions } from "./PostgreSQLRuntime.js";
 import { resolve_entity_scope_identity } from "./EntityScope.js";
 import { localUnitError, type EntityLocalUnitOwnership } from "./EntityLocalUnit.js";
@@ -48,9 +48,10 @@ function migrationV3SQL(schema: string, role: string) {
 export const MIGRATION_CHECKSUMS = Object.freeze(["", digest(metadataDDL("_xpell_schema")), digest(canonicalJSON(migrationV2SQL("_xpell_schema"))),
     digest(canonicalJSON(migrationV3SQL("_xpell_schema", "_xpell_runtime_role"))), recoveryChecksum]);
 export function postgresqlInventory(entities: PostgreSQLStoreEntity[]) {
+    const names = physicalTableNames(entities.map(e => e._physical_identity));
     const layouts = entities.map(e => {
         assertPostgreSQLIdentity(e._definition, e._physical_identity);
-        return layoutFor(e._definition, e._physical_identity._physical_identity);
+        return layoutFor(e._definition, e._physical_identity._physical_identity, names.get(e._physical_identity._physical_identity));
     });
     if (!layouts.length || new Set(layouts.map(l => l._identity)).size !== layouts.length || new Set(layouts.map(l => l._table)).size !== layouts.length) throw pgError("SCHEMA_COLLISION");
     const inventory = layouts.map(l => ({ identity: l._identity, definition: l._definition_hash, layout: l._layout_hash }))
@@ -61,23 +62,44 @@ export function postgresqlInventory(entities: PostgreSQLStoreEntity[]) {
 /** Generated identifiers only; values remain parameters in all record operations. */
 export function recordDDL(schema: string, layout: PGLayout): string[] {
     const table = pgNamespace(schema, layout._table), guard = pgNamespace(schema, `g_${digest(layout._table).slice(0, 48)}`), unique = pgNamespace(schema, `u_${digest(layout._table).slice(0, 48)}`);
+    const absent = quote(layout._absent), rowKey = quote(layout._row_key);
     const columns = layout._fields.map(f => {
-        const col = quote(f._column), s = layout._schema[f._name];
-        const checks: string[] = [];
+        const col = quote(f._column), s = layout._schema[f._name], checks: string[] = [];
         if (f._type === "number") {
             checks.push(`(${col} > '-Infinity'::float8 AND ${col} < 'Infinity'::float8)`);
             for (const [key, op] of [["_min", ">="], ["_max", "<="]]) {
                 if (s[key] != null) { const n = Number(s[key]); if (!Number.isFinite(n)) throw pgError("SCHEMA"); checks.push(`${col} ${op} ${n}`); }
             }
         }
-        return `${col} ${f._sql}${f._required ? " NOT NULL" : ""}${checks.length ? ` CHECK (${col} IS NULL OR (${checks.join(" AND ")}))` : ""}`;
+        if (f._bounded_bytes) checks.push(`octet_length(${col}) <= ${f._bounded_bytes}`);
+        if (f._sql === "JSONB") checks.push(`jsonb_typeof(${col}) = '${f._type}'`);
+        // E2: only the field-level enum is a value constraint.
+        if (s._enum && f._sql !== "JSONB" && f._type !== "hash") {
+            if (!Array.isArray(s._enum) || !s._enum.length) throw pgError("SCHEMA");
+            const values = s._enum.map((v: any) => {
+                if (typeof v === "string") return literal(v) + `::${f._sql}`;
+                if (typeof v === "number" && Number.isFinite(v) || typeof v === "boolean") return String(v) + `::${f._sql}`;
+                throw pgError("SCHEMA_UNSUPPORTED");
+            });
+            checks.push(`${col} IN (${values.join(",")})`);
+        }
+        let defaultSQL = "";
+        if (Object.hasOwn(s, "_default") && f._type !== "hash") {
+            const value = projected(f, normalizeScalar(layout, f._name, s._default));
+            defaultSQL = value === null ? " DEFAULT NULL" : " DEFAULT " + (typeof value === "string" ? literal(value) : String(value)) + `::${f._sql}`;
+        }
+        return `${col} ${f._sql}${f._sql === "TEXT" ? ' COLLATE "C"' : ""}${f._required ? " NOT NULL" : ""}${defaultSQL}${checks.length ? ` CHECK (${col} IS NULL OR (${checks.join(" AND ")}))` : ""}`;
     });
-    const statements = [`CREATE TABLE ${table} (_row_key uuid PRIMARY KEY, _json text NOT NULL CHECK (json_typeof(_json::json)='object'), ${columns.join(",")})`];
+    const optional = layout._fields.filter(f => !f._required).map(f => literal(f._name));
+    const missingChecks = layout._fields.filter(f => !f._required).map(f => `CHECK(NOT (${literal(f._name)}=ANY(${absent})) OR ${quote(f._column)} IS NULL)`);
+    const digests = layout._fields.filter(f => f._digest).map(f => `${quote(f._digest!)} bytea CHECK(${quote(f._digest!)} IS NULL OR octet_length(${quote(f._digest!)})=32)`);
+    const statements = [`CREATE TABLE ${table} (${rowKey} uuid PRIMARY KEY,${columns.join(",")},${absent} text[] COLLATE "C" NOT NULL DEFAULT '{}' CHECK(coalesce(array_ndims(${absent}),1)=1 AND array_position(${absent},NULL) IS NULL AND ${absent} <@ ARRAY[${optional.join(",")}]::text[])${missingChecks.length ? "," + missingChecks.join(",") : ""}${digests.length ? "," + digests.join(",") : ""})`];
     for (const f of layout._fields.filter(f => f._indexed)) {
         const index = quote(`i_${digest(layout._table + f._column).slice(0, 48)}`), col = quote(f._column);
-        statements.push(`CREATE ${f._unique && f._sql !== "BYTEA" ? "UNIQUE " : ""}INDEX ${index} ON ${table} (${f._sql === "BYTEA" ? `pg_catalog.sha256(${col})` : col}) WHERE ${col} IS NOT NULL`);
+        statements.push(`CREATE ${f._unique && !f._digest ? "UNIQUE " : ""}INDEX ${index} ON ${table} (${quote(f._digest ?? f._column)}) WHERE ${col} IS NOT NULL`);
     }
-    const immutable = layout._fields.filter(f => f._immutable).map(f => `NEW.${quote(f._column)} IS DISTINCT FROM OLD.${quote(f._column)}`).join(" OR ");
+    const immutable = [`NEW.${rowKey} IS DISTINCT FROM OLD.${rowKey}`, ...layout._fields.filter(f => f._immutable).map(f => `NEW.${quote(f._column)} IS DISTINCT FROM OLD.${quote(f._column)} OR (${literal(f._name)}=ANY(NEW.${absent})) IS DISTINCT FROM (${literal(f._name)}=ANY(OLD.${absent}))`)].join(" OR ");
+    const computed = layout._fields.filter(f => f._digest).map(f => `NEW.${quote(f._digest!)} := pg_catalog.sha256(pg_catalog.convert_to(NEW.${quote(f._column)},'UTF8'));`).join("\n");
     statements.push(`CREATE FUNCTION ${guard}() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog AS $guard$
 BEGIN
  IF current_setting('transaction_isolation') <> 'serializable' OR current_setting('synchronous_commit') <> 'on' THEN
@@ -85,12 +107,17 @@ BEGIN
  END IF;
  ${layout._append_only ? "IF TG_OP <> 'INSERT' THEN RAISE EXCEPTION USING ERRCODE='P0001', MESSAGE='E_ENTITY_APPEND_ONLY'; END IF;" : ""}
  ${immutable ? `IF TG_OP='UPDATE' AND (${immutable}) THEN RAISE EXCEPTION USING ERRCODE='P0001', MESSAGE='E_ENTITY_IMMUTABLE'; END IF;` : ""}
- IF TG_OP='DELETE' THEN RETURN OLD; END IF; RETURN NEW;
+ IF TG_OP='DELETE' THEN RETURN OLD; END IF;
+ IF cardinality(NEW.${absent}) <> (SELECT count(DISTINCT n COLLATE "C") FROM unnest(NEW.${absent}) n) THEN
+  RAISE EXCEPTION USING ERRCODE='P0001', MESSAGE='E_ENTITY_POSTGRESQL_RECORD';
+ END IF;
+ ${computed}
+ RETURN NEW;
 END $guard$`);
     statements.push(`CREATE TRIGGER ep_write_guard BEFORE INSERT OR UPDATE OR DELETE ON ${table} FOR EACH ROW EXECUTE FUNCTION ${guard}()`);
-    const checks = layout._fields.filter(f => f._unique && f._sql === "BYTEA").map(f => {
-        const c = quote(f._column);
-        return `IF NEW.${c} IS NOT NULL AND EXISTS(SELECT 1 FROM ${table} r WHERE pg_catalog.sha256(r.${c})=pg_catalog.sha256(NEW.${c}) AND r.${c}=NEW.${c} AND r._row_key<>NEW._row_key) THEN RAISE EXCEPTION USING ERRCODE='23505', MESSAGE='E_ENTITY_POSTGRESQL_UNIQUE'; END IF;`;
+    const checks = layout._fields.filter(f => f._unique && f._digest).map(f => {
+        const c = quote(f._column), d = quote(f._digest!);
+        return `IF NEW.${c} IS NOT NULL AND EXISTS(SELECT 1 FROM ${table} r WHERE r.${d}=NEW.${d} AND r.${c}=NEW.${c} AND r.${rowKey}<>NEW.${rowKey}) THEN RAISE EXCEPTION USING ERRCODE='23505', MESSAGE='E_ENTITY_POSTGRESQL_UNIQUE'; END IF;`;
     });
     statements.push(`CREATE FUNCTION ${unique}() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog AS $unique$ BEGIN ${checks.join("\n")} RETURN NEW; END $unique$`);
     statements.push(`CREATE CONSTRAINT TRIGGER ep_unique_guard AFTER INSERT OR UPDATE ON ${table} DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION ${unique}()`);
@@ -108,7 +135,7 @@ export async function fingerprint(client: PoolClient, schema: string, table: str
       FROM unnest($1::text[]) required(name) LEFT JOIN pg_class c ON c.oid=to_regclass(required.name)`, [relations])).rows;
     if (states.length !== relations.length || states.some(s => s.relkind !== "r" || s.relpersistence !== "p" || !s.indexes_ready || !s.triggers_enabled)) throw pgError("SCHEMA_MISMATCH");
     const result = await client.query(`SELECT
-      (SELECT json_agg(row_to_json(c) ORDER BY c.attnum) FROM (SELECT a.attnum,a.attname,format_type(a.atttypid,a.atttypmod) AS type,a.attnotnull,pg_get_expr(d.adbin,d.adrelid) AS default_value FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid=to_regclass($1) AND a.attnum>0 AND NOT a.attisdropped) c) AS columns,
+      (SELECT json_agg(row_to_json(c) ORDER BY c.attnum) FROM (SELECT a.attnum,a.attname,format_type(a.atttypid,a.atttypmod) AS type,a.attnotnull,a.attcollation::regcollation::text AS collation,pg_get_expr(d.adbin,d.adrelid) AS default_value FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid=to_regclass($1) AND a.attnum>0 AND NOT a.attisdropped) c) AS columns,
       (SELECT json_agg(pg_get_indexdef(i.indexrelid) ORDER BY pg_get_indexdef(i.indexrelid)) FROM pg_index i WHERE i.indrelid=to_regclass($1)) AS indexes,
       (SELECT json_agg(pg_get_constraintdef(c.oid) ORDER BY pg_get_constraintdef(c.oid)) FROM pg_constraint c WHERE c.conrelid=to_regclass($1)) AS constraints,
       (SELECT json_agg(json_build_array(pg_get_triggerdef(t.oid),pg_get_functiondef(t.tgfoid)) ORDER BY t.tgname) FROM pg_trigger t WHERE t.tgrelid=to_regclass($1) AND NOT t.tgisinternal) AS triggers`, [pgNamespace(schema, table)]);

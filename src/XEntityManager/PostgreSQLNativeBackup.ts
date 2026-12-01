@@ -6,7 +6,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { Transform, type Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { FileHandle } from "node:fs/promises";
-import { canonicalJSON, digest, normalizeScalar, projected, quote, pgError } from "./PostgreSQLValues.js";
+import { canonicalJSON, digest, normalizeScalar, projected, quote, pgError, decodeRecord, recordSelect } from "./PostgreSQLValues.js";
 import { pgNamespace, poolConfiguration, sanitizedPGError, type PostgreSQLConnectionOptions } from "./PostgreSQLRuntime.js";
 import { postgresqlInventory, verifyEntitySchema, type PostgreSQLStoreEntity } from "./PostgreSQLSchema.js";
 import { assertPostgreSQLPause, type PostgreSQLStoreOwner, type PostgreSQLWritePause } from "./PostgreSQLOwnership.js";
@@ -62,7 +62,7 @@ export async function inspectPostgreSQLStore(options: PostgreSQLPausedStore & { 
             if (meta.length !== 1 || meta[0].store_id !== c._expected_store_id || meta[0].schema_version !== c._expected_schema_version || meta[0].inventory_sha256 !== inventory._sha256) throw pgError("STORE_IDENTITY");
             const names = (await client.query("SELECT t.relname,t.relkind,t.relpersistence FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace WHERE n.nspname=$1 AND t.relkind IN ('r','p','f','v','m','S') ORDER BY t.relname", [c._schema])).rows;
             const expected = ["ep_store","ep_migrations","ep_entities","ep_fence",...(c._expected_schema_version===4?RECOVERY_TABLES:[]),...inventory._layouts.map(l => l._table)].sort();
-            if (canonicalJSON(names.map(n => n.relname)) !== canonicalJSON(expected) || names.some(n => n.relkind !== "r" || n.relpersistence !== "p")) throw pgError("SCHEMA_MISMATCH");
+            if (canonicalJSON(names.map(n => n.relname).sort()) !== canonicalJSON(expected) || names.some(n => n.relkind !== "r" || n.relpersistence !== "p")) throw pgError("SCHEMA_MISMATCH");
             const functions = (await client.query("SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1 ORDER BY p.proname", [c._schema])).rows;
             const requiredFunctions = inventory._layouts.flatMap(l => ["g_","u_"].map(prefix => prefix + digest(l._table).slice(0,48))).concat(c._expected_schema_version===4?[...RECOVERY_FUNCTIONS]:[]).sort();
             if (canonicalJSON(functions.map(f => f.proname)) !== canonicalJSON(requiredFunctions)) throw pgError("SCHEMA_MISMATCH");
@@ -72,22 +72,20 @@ export async function inspectPostgreSQLStore(options: PostgreSQLPausedStore & { 
                 assertPostgreSQLPause(options._pause, options._owner);
                 await verifyEntitySchema(client as any, name => pgNamespace(c._schema, name), layout);
                 const records: Record<string, any>[] = [], unique = new Map(layout._fields.filter(f => f._unique).map(f => [f._name, new Set<string>()]));
-                await client.query(`DECLARE ep_snapshot_cursor NO SCROLL CURSOR FOR SELECT * FROM ${pgNamespace(c._schema,layout._table)} ORDER BY _row_key`);
+                await client.query(`DECLARE ep_snapshot_cursor NO SCROLL CURSOR FOR SELECT ${recordSelect(layout)} FROM ${pgNamespace(c._schema,layout._table)} ORDER BY ${quote(layout._row_key)}`);
                 for (;;) {
                     const rows = (await client.query("FETCH FORWARD 1000 FROM ep_snapshot_cursor")).rows;
                     if (!rows.length) break;
                     for (const row of rows) {
-                        bytes += Buffer.byteLength(row._json); if (++count > 1000000 || bytes > 512 * 1024 * 1024) throw pgError("SNAPSHOT_LIMIT");
-                        const record = JSON.parse(row._json);
+                        const record = decodeRecord(layout, row);
+                        bytes += Buffer.byteLength(JSON.stringify(record)); if (++count > 1000000 || bytes > 512 * 1024 * 1024) throw pgError("SNAPSHOT_LIMIT");
                         if (!record || Array.isArray(record) || Object.keys(record).some(k => !Object.hasOwn(layout._schema,k))) throw pgError("VALUE");
                         for (const f of layout._fields) {
                             const value = record[f._name];
                             if (value === undefined || value === null) { if (f._required) throw pgError("REQUIRED"); }
                             else if (canonicalJSON(normalizeScalar(layout,f._name,value)) !== canonicalJSON(value)) throw pgError("VALUE");
-                            const encoded = projected(f,value), actual = row[f._column];
-                            if (Buffer.isBuffer(encoded) ? !Buffer.isBuffer(actual) || !encoded.equals(actual) : encoded !== actual) throw pgError("PROJECTION_MISMATCH");
-                            if (encoded !== null && unique.has(f._name)) {
-                                const key = Buffer.isBuffer(encoded) ? encoded.toString("base64") : canonicalJSON(encoded);
+                            if (value !== undefined && value !== null && unique.has(f._name)) {
+                                const key = canonicalJSON(value);
                                 const seen = unique.get(f._name)!; if (seen.has(key)) throw pgError("CONSTRAINT"); seen.add(key);
                             }
                         }

@@ -8,7 +8,7 @@ import { verifyEntitySchema, assertPostgreSQLIdentity, verifyPostgreSQLFence } f
 import { localUnitError, type EntityLocalUnit } from "./EntityLocalUnit.js";
 import type { LocalUnitExecution } from "./EntityLocalUnitBackend.js";
 import { preparePostgreSQLUnit, executePostgreSQLUnit, type PostgreSQLUnitEntity } from "./PostgreSQLLocalUnit.js";
-import { layoutFor, normalizeScalar, pgError, prepareRecord, projected, quote, sqliteStringKey, type PGLayout } from "./PostgreSQLValues.js";
+import { layoutFor, normalizeScalar, pgError, prepareRecord, projected, quote, sqliteStringKey, decodeRecord, recordColumns, recordValues, recordSelect, type PGLayout } from "./PostgreSQLValues.js";
 import { exactCount, orderSQL, pageOptions, PG_OPERATORS, whereSQL } from "./PostgreSQLQuery.js";
 import { resolvePostgreSQLOwner } from "./PostgreSQLOwnership.js";
 
@@ -30,7 +30,7 @@ export class PostgreSQLEntityProvider implements EntityProvider {
         this.#runtime = runtime;
         this.#identity = JSON.parse(JSON.stringify(options._physical_identity));
         this._physical_entity_name = this.#identity._physical_entity_name;
-        this.#layout = layoutFor(options._definition, this.#identity._physical_identity);
+        this.#layout = layoutFor(options._definition, this.#identity._physical_identity, runtime.physicalTable(this.#identity));
     }
 
     #namespace = (name: string) => this.#runtime.namespace(this.#identity, name);
@@ -40,7 +40,7 @@ export class PostgreSQLEntityProvider implements EntityProvider {
         this.#disposed = false; this.#initialized = true;
     }
     async syncSchema(definition: any) {
-        const layout = layoutFor(definition, this.#identity._physical_identity);
+        const layout = layoutFor(definition, this.#identity._physical_identity, this.#layout._table);
         if (layout._definition_hash !== this.#layout._definition_hash || layout._layout_hash !== this.#layout._layout_hash) throw pgError("SCHEMA_MISMATCH");
         await this.init();
     }
@@ -105,13 +105,13 @@ export class PostgreSQLEntityProvider implements EntityProvider {
         }, () => { if (!finalize) throw localUnitError(); finalize(); });
         } finally { leave?.(); }
     }
-    #columns() { return ["_json", ...this.#layout._fields.map(f => f._column)]; }
-    #values(record: any) { return [JSON.stringify(record), ...this.#layout._fields.map(f => projected(f, record[f._name]))]; }
+    #columns() { return recordColumns(this.#layout); }
+    #values(record: any) { return recordValues(this.#layout, record); }
 
     async add(input: any) {
         const record = await prepareRecord(this.#layout, input);
         return this.#operation(true, async client => {
-            const columns = ["_row_key", ...this.#columns()], values = [randomUUID(), ...this.#values(record)];
+            const columns = [this.#layout._row_key, ...this.#columns()], values = [randomUUID(), ...this.#values(record)];
             await client.query(`INSERT INTO ${this.#namespace(this.#layout._table)} (${columns.map(quote).join(",")}) VALUES (${values.map((_, i) => `$${i + 1}`).join(",")})`, values);
             return record;
         });
@@ -119,17 +119,17 @@ export class PostgreSQLEntityProvider implements EntityProvider {
     async get(id: string) {
         const where = whereSQL(this.#layout, { _id: id });
         return this.#operation(false, async client => {
-            const rows = (await client.query(`SELECT _json FROM ${this.#namespace(this.#layout._table)}${where._sql}`, where._values)).rows;
+            const rows = (await client.query(`SELECT ${recordSelect(this.#layout)} FROM ${this.#namespace(this.#layout._table)}${where._sql}`, where._values)).rows;
             if (rows.length > 1) throw pgError("CONSTRAINT");
-            return rows.length ? JSON.parse(rows[0]._json) : null;
+            return rows.length ? decodeRecord(this.#layout, rows[0]) : null;
         });
     }
     async find(query: any = {}, options: EntityProviderFindOptions = {}) {
         const where = whereSQL(this.#layout, query), page = pageOptions(options), order = orderSQL(this.#layout, options);
         return this.#operation(false, async client => {
             const total = exactCount((await client.query(`SELECT count(*)::text AS total FROM ${this.#namespace(this.#layout._table)}${where._sql}`, where._values)).rows[0].total);
-            const rows = (await client.query(`SELECT _json FROM ${this.#namespace(this.#layout._table)}${where._sql}${order} LIMIT $${where._values.length + 1} OFFSET $${where._values.length + 2}`, [...where._values, page._limit, page._skip])).rows;
-            const data = rows.map(r => JSON.parse(r._json));
+            const rows = (await client.query(`SELECT ${recordSelect(this.#layout)} FROM ${this.#namespace(this.#layout._table)}${where._sql}${order} LIMIT $${where._values.length + 1} OFFSET $${where._values.length + 2}`, [...where._values, page._limit, page._skip])).rows;
+            const data = rows.map(r => decodeRecord(this.#layout, r));
             return { _meta: { _name: this.#identity._logical_entity_id, _skip: page._skip, _limit: page._limit,
                 _total_records: total, _records: data.length, ...(options._include_schema ? { _schema: JSON.parse(JSON.stringify(this.#layout._schema)) } : {}) },
                 _data: data, _vectors_ids: {}, _matrices: {} };
@@ -146,11 +146,11 @@ export class PostgreSQLEntityProvider implements EntityProvider {
         // Hash work and input validation precede BEGIN. Existing Hash values are not rehashed.
         const prepared = await prepareRecord(this.#layout, updates, {});
         return this.#operation(true, async client => {
-            const rows = (await client.query(`SELECT _row_key,_json FROM ${this.#namespace(this.#layout._table)}${where._sql}${orderSQL(this.#layout, { _sort: { _sort_by: "_id" } })} FOR UPDATE`, where._values)).rows;
+            const rows = (await client.query(`SELECT ${recordSelect(this.#layout)} FROM ${this.#namespace(this.#layout._table)}${where._sql}${orderSQL(this.#layout, { _sort: { _sort_by: "_id" } })} FOR UPDATE`, where._values)).rows;
             for (const row of rows) {
-                const next = await prepareRecord(this.#layout, prepared, JSON.parse(row._json));
+                const next = await prepareRecord(this.#layout, prepared, decodeRecord(this.#layout, row));
                 const values = this.#values(next);
-                await client.query(`UPDATE ${this.#namespace(this.#layout._table)} SET ${this.#columns().map((c, i) => `${quote(c)}=$${i + 1}`).join(",")} WHERE _row_key=$${values.length + 1}`, [...values, row._row_key]);
+                await client.query(`UPDATE ${this.#namespace(this.#layout._table)} SET ${this.#columns().map((c, i) => `${quote(c)}=$${i + 1}`).join(",")} WHERE ${quote(this.#layout._row_key)}=$${values.length + 1}`, [...values, row[this.#layout._row_key]]);
             }
             return { _updated: rows.length };
         });
@@ -160,8 +160,8 @@ export class PostgreSQLEntityProvider implements EntityProvider {
         if (!filter || !Object.keys(filter).length) throw pgError("QUERY_UNSUPPORTED");
         const where = whereSQL(this.#layout, filter);
         return this.#operation(true, async client => {
-            const rows = (await client.query(`SELECT _row_key FROM ${this.#namespace(this.#layout._table)}${where._sql}${orderSQL(this.#layout, { _sort: { _sort_by: "_id" } })} FOR UPDATE`, where._values)).rows;
-            for (const row of rows) await client.query(`DELETE FROM ${this.#namespace(this.#layout._table)} WHERE _row_key=$1`, [row._row_key]);
+            const rows = (await client.query(`SELECT ${quote(this.#layout._row_key)} FROM ${this.#namespace(this.#layout._table)}${where._sql}${orderSQL(this.#layout, { _sort: { _sort_by: "_id" } })} FOR UPDATE`, where._values)).rows;
+            for (const row of rows) await client.query(`DELETE FROM ${this.#namespace(this.#layout._table)} WHERE ${quote(this.#layout._row_key)}=$1`, [row[this.#layout._row_key]]);
             return { _deleted: rows.length };
         });
     }

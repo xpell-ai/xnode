@@ -39,7 +39,7 @@ test('failed concurrent rebuild leaves a required index invalid despite identica
   const index = (await owner.query("SELECT ci.relname,pg_get_indexdef(i.indexrelid) AS ddl FROM pg_index i JOIN pg_class ci ON ci.oid=i.indexrelid WHERE i.indrelid=to_regclass($1) AND pg_get_indexdef(i.indexrelid) LIKE $2", ['xpell73.' + quote(table), '%' + field._column + '%'])).rows[0];
   await owner.query(`DROP INDEX xpell73.${quote(index.relname)}`);
   await owner.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
-  await owner.query(`UPDATE xpell73.${quote(table)} SET ${quote(field._column)}=1,_json=$1 WHERE ${quote(field._column)}=2`, [JSON.stringify({ ...second, score: 1 })]);
+  await owner.query(`UPDATE xpell73.${quote(table)} SET ${quote(field._column)}=1 WHERE ${quote(field._column)}=2`);
   await owner.query('COMMIT');
   await assert.rejects(owner.query(index.ddl.replace('CREATE UNIQUE INDEX ', 'CREATE UNIQUE INDEX CONCURRENTLY ')), e => e.code === '23505');
   const state = (await owner.query('SELECT indisvalid,indisready,pg_get_indexdef(indexrelid) AS ddl FROM pg_index WHERE indexrelid=to_regclass($1)', ['xpell73.' + quote(index.relname)])).rows[0];

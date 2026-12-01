@@ -58,11 +58,11 @@ test('whole multi-record operation rolls back on uniqueness failure and native w
   await assert.rejects(p.update({ score: { _in: [1, 2] } }, { name: 'collision' }), isPGError('CONSTRAINT'));
   assert.deepEqual(await p.get(a._id), a); assert.deepEqual(await p.get(b._id), b);
   const c = await f.client(); const table = '"xpell73"."' + f.inventory._layouts[0]._table + '"';
-  await assert.rejects(c.query(`UPDATE ${table} SET _json=_json`), e => e.code === 'P0001');
+  await assert.rejects(c.query(`UPDATE ${table} SET score=score`), e => e.code === 'P0001');
   await assert.rejects(c.query(`TRUNCATE ${table}`), e => e.code === '42501');
   const id = f.inventory._layouts[0]._fields.find(f => f._name === '_id');
   await c.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
-  await assert.rejects(c.query(`UPDATE ${table} SET ${quote(id._column)}=$1`, [Buffer.from('forbidden')]), e => e.code === 'P0001');
+  await assert.rejects(c.query(`UPDATE ${table} SET ${quote(id._column)}=$1`, ['forbidden']), e => e.code === 'P0001');
   await c.query('ROLLBACK');
 });
 
@@ -106,10 +106,10 @@ test('count and page share one real repeatable-read snapshot during a concurrent
 test('real exact count exceeds the default 100000-row page limit without count truncation', { timeout: 90000 }, async t => {
   const f = await fixture(t, [simpleDefinition()], { connection: { _timeouts: { _statement_ms: 60000 } } });
   const p = f.make(); await p.init(); const owner = await f.client('owner'), layout = f.inventory._layouts[0];
-  const fieldValue = field => field._name === '_id' ? "convert_to('bulk-'||i,'UTF8')" : field._name === 'name' ? "convert_to('name-'||i,'UTF8')"
-    : ['_created_at', '_updated_at'].includes(field._name) ? "convert_to($1::text,'UTF8')" : field._name === 'score' ? '(i%100)::float8' : 'NULL';
-  const columns = ['_row_key', '_json', ...layout._fields.map(f => f._column)];
-  const values = ["gen_random_uuid()", "json_build_object('_id','bulk-'||i,'name','name-'||i,'score',i%100,'_created_at',$1::text,'_updated_at',$1::text)::text", ...layout._fields.map(fieldValue)];
+  const fieldValue = field => field._name === '_id' ? "'bulk-'||i" : field._name === 'name' ? "'name-'||i"
+    : ['_created_at', '_updated_at'].includes(field._name) ? "$1::timestamptz" : field._name === 'score' ? '(i%100)::float8' : 'NULL';
+  const columns = [layout._row_key, ...layout._fields.map(f => f._column), layout._absent];
+  const values = ["gen_random_uuid()", ...layout._fields.map(fieldValue), "ARRAY['active','note']::text[]"];
   await owner.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
   try {
     await owner.query("SET LOCAL statement_timeout='60s'; SET LOCAL enable_seqscan=off");

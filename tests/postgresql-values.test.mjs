@@ -8,7 +8,7 @@ import bcrypt from 'bcryptjs';
 import { randomUUID, createHash } from 'node:crypto';
 import { fixture, simpleDefinition, scopeIdentity, isPGError } from './postgresql-fixture.mjs';
 import { SQLiteEntityProvider } from '../dist/XEntityManager/SQLiteEntityProvider.js';
-import { sqliteStringKey, projected, prepareRecord, quote } from '../dist/XEntityManager/PostgreSQLValues.js';
+import { sqliteStringKey, projected, prepareRecord, quote, recordColumns, recordValues } from '../dist/XEntityManager/PostgreSQLValues.js';
 import { recordDDL } from '../dist/XEntityManager/PostgreSQLSchema.js';
 
 async function sqlite(t, definition) {
@@ -18,8 +18,8 @@ async function sqlite(t, definition) {
   await provider.init(); t.after(async () => { await provider.dispose(); await fs.rm(work, { recursive: true, force: true }); }); return provider;
 }
 export async function nativeInsert(client, layout, record, schema = 'xpell73') {
-  const columns = ['_row_key', '_json', ...layout._fields.map(f => f._column)];
-  const values = [randomUUID(), JSON.stringify(record), ...layout._fields.map(f => projected(f, record[f._name]))];
+  const columns = [layout._row_key, ...recordColumns(layout)];
+  const values = [randomUUID(), ...recordValues(layout, record)];
   return client.query(`INSERT INTO ${quote(schema)}.${quote(layout._table)} (${columns.map(quote).join(',')}) VALUES(${values.map((_, i) => '$' + (i + 1)).join(',')})`, values);
 }
 
@@ -32,51 +32,26 @@ test('string projection matches native SQLite for well-formed Unicode and embedd
   } finally { db.close(); }
 });
 
-// Explicit owner-approved exception: SQLite's native lone-surrogate encoding differs
-// across Node22/24. Retain this assertion as deferred evidence, not a compatibility PASS.
-test('DEFERRED: SQLite parity for unpaired UTF-16 surrogate keys', {
-  skip: 'Owner-approved deferral on 2026-11-25; see PostgreSQL provider contract: Unicode compatibility exception'
-}, () => {
-  const db = new Database(':memory:');
-  try {
-    for (const value of ['\ud800', '\udc00', 'a\ud800z']) {
-      assert.equal(sqliteStringKey(value).toString('hex').toUpperCase(), db.prepare('SELECT hex(?) AS hex').get(value).hex);
-    }
-  } finally { db.close(); }
-});
-
-test('PostgreSQL fixed string codec preserves unpaired surrogates independently of Node version', () => {
-  for (const [value, hex] of [['\ud800', 'eda080'], ['\udc00', 'edb080'], ['\ufffd', 'efbfbd'], ['a\ud800z', '61eda0807a']]) {
-    assert.equal(sqliteStringKey(value).toString('hex'), hex);
-  }
-});
-
-test('real PostgreSQL preserves distinct exceptional Unicode IDs/values, exact uniqueness and restart reads', async t => {
+// The owner-approved relational correction replaces PG exceptional-string storage
+// with explicit rejection. Historical P1 parity SKIPs remain historical evidence.
+test('relational PostgreSQL rejects NUL and unpaired surrogates before effects', async t => {
   const f = await fixture(t), p = f.make(); await p.init();
-  const values = ['\ud800', '\udc00', '\ufffd', 'a\ud800z', 'a\ufffdz'];
-  for (const name of values) {
-    const row = await p.add({ _id: 'id-' + name, name });
-    assert.equal(row.name, name); assert.equal((await p.get('id-' + name)).name, name);
-    assert.deepEqual((await p.find({ name }))._data.map(r => r._id), ['id-' + name]);
-    await assert.rejects(p.add({ name }), isPGError('CONSTRAINT'));
+  for (const value of ['\0', 'a\0b', '\ud800', '\udc00', 'a\ud800z']) {
+    await assert.rejects(p.add({ name: value }), isPGError('VALUE_ENCODING'));
+    await assert.rejects(p.add({ _id: value, name: 'valid' }), isPGError('VALUE_ENCODING'));
+    await assert.rejects(p.find({ name: value }), isPGError('VALUE_ENCODING'));
   }
-  await assert.rejects(p.update({ _id: 'id-\ud800' }, { name: '\ufffd' }), isPGError('CONSTRAINT'));
-  assert.deepEqual((await p.find({}, { _sort: { _sort_by: 'name' } }))._data.map(r => r.name),
-    ['a\ud800z', 'a\ufffdz', '\ud800', '\udc00', '\ufffd']);
-  await p.dispose(); await f.handle.close();
-  const reopened = f.make(f.definitions[0], f.runtime()); await reopened.init();
-  for (const name of values) assert.equal((await reopened.get('id-' + name)).name, name);
-  assert.equal(await reopened.count(), values.length);
+  assert.equal(await p.count(), 0);
 });
 
 test('real PostgreSQL and SQLite preserve JSON, dates, null/absent and well-formed Unicode keys', async t => {
   const def = simpleDefinition('values', { details: { _type: 'Object' }, items: { _type: 'Array' }, when: { _type: 'Date', _index: true } });
   const f = await fixture(t, [def]), pg = f.make(); await pg.init(); const sq = await sqlite(t, def);
-  const names = ['', 'A', 'a', 'a\0b', 'שלום', '😀', '\ufffd'];
+  const names = ['', 'A', 'a', 'a_b', 'שלום', '😀', '\ufffd'];
   for (let i = 0; i < names.length; i++) {
     const input = { _id: 'legacy-' + i, _created_at: '2020-01-01T00:00:00.000Z', _updated_at: '2020-01-01T00:00:00.000Z',
       name: names[i], score: i === 0 ? 0 : 1.5, active: i % 2, when: '2026-01-01T03:00:00+03:00',
-      details: { z: 1, a: [true, null, { value: '\ud800\0' }] }, items: [3, 'x'], ...(i === 0 ? { note: null } : {}) };
+      details: { z: 1, a: [true, null, { value: 'שלום😀' }] }, items: [3, 'x'], ...(i === 0 ? { note: null } : {}) };
     const a = await pg.add(input), b = await sq.add(input);
     assert.equal(JSON.stringify(a), JSON.stringify(b)); assert.deepEqual(await pg.get(a._id), b);
   }

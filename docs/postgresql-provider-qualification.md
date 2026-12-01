@@ -73,7 +73,7 @@ Retain evidence outside source or remove only the caller-owned temporary directo
 
 ## Test coverage and evidence
 
-The suites cover portable/manager envelopes; well-formed Unicode/NUL and JSON/date/null equivalence with real SQLite, plus independent PG exceptional-Unicode invariants; Hash; long keys and injected digest collisions; native constraints/roles; concurrent duplicate writers; whole-operation rollback; missing/wrong/partial schema; migration checksum/interruption/commit-uncertainty; pool queue/acquisition/lock/deadline/late checkout; idle/active loss; TLS; XNode-owned normal/failure shutdown; and child process-kill persistence. A real 100003-row fixture checks exact totals beyond the default page limit; its seeding-only planner preference is not a performance claim.
+The suites cover portable/manager envelopes; well-formed Unicode and JSON/date/null equivalence with real SQLite, plus explicit relational PostgreSQL rejection of NUL/unpaired-surrogate input; Hash; long keys and injected digest collisions; native constraints/roles; concurrent duplicate writers; whole-operation rollback; missing/wrong/partial schema; migration checksum/interruption/commit-uncertainty; pool queue/acquisition/lock/deadline/late checkout; idle/active loss; TLS; XNode-owned normal/failure shutdown; and child process-kill persistence. A real 100003-row fixture checks exact totals beyond the default page limit; its seeding-only planner preference is not a performance claim.
 
 The original provider conformance function contains many assertions but is one named runner test, not one test per assertion. Report the actual TAP PASS/FAIL/SKIP/cancelled totals, exact source/artifact/lock hashes and commands for each lane. Do not add together overlapping reruns or substitute fixtures for required real persistence evidence. Node22/Node24 and native/container results are separate.
 
@@ -108,3 +108,23 @@ The two review findings were reproduced before source corrections on exact commi
 The invalid index is created by the non-superuser maintenance owner through a real failed `CREATE UNIQUE INDEX CONCURRENTLY` after synthetic duplicate values; `pg_get_indexdef` stays identical while validity/readiness flags become false. No system-catalog updates or mocked driver responses are used. Trigger/table changes are also ordinary maintenance-owner DDL.
 
 `tests/postgresql-review.test.mjs` retains these negative cases and covers required apps/entities missing, trusted legacy-artifact PG placement, healthy PG/SQLite startup and unchanged unrelated registration-error behavior. Its child actor `postgresql-startup-worker.mjs` runs actual XNode/ServerXVM disk loading, not a patched load hook. Failure assertions cover rejected startup, `_started=false`, MCP not-ready, no `server:started`, stopped core/listeners and closed owned pools. Exact corrected-run counts and archive/log identities are recorded in `tests/fixtures/postgresql/qualification.json` and the task handoff. The existing Unicode exception remains one explicit deferred assertion per PG lane.
+
+## Relational correction — 30 November 2026
+
+Current source uses the fresh-store `postgresql-relational-v1` layout documented in the provider contract. New coverage is `tests/postgresql-relational.test.mjs`; existing PostgreSQL fixtures now inspect native columns and preserve all protection, uncertainty, concurrency and recovery assertions. NUL/unpaired-surrogate acceptance and its historical parity SKIP are replaced by explicit rejection tests under the approved new input policy. Historical results above remain historical.
+
+No existing database conversion, v5 migration, package publication or SQLite behavior change is part of this correction. Exact locally executed counts and working-source hashes accompany the owner-authorized project-branch handoff; do not reuse historical counts as new passes.
+
+### Executed working-source qualification
+
+On 30 November 2026, Node 22.23.1 / PostgreSQL 17.12 / pg 8.23.1:
+
+| Lane | PASS | FAIL | SKIP |
+| --- | ---: | ---: | ---: |
+| Complete PostgreSQL suite, including relational, P1/P2 and native v4 recovery | 205 | 0 | 0 |
+| SQLite conformance, bindings, units, Hash, durability, historical import/backup | 224 | 0 | 0 |
+| Router local application/network, both real backends and synthetic browser Google | 25 | 0 | 0 |
+
+These are separate overlapping cohorts, not a summed unique total. Both TypeScript builds and the unchanged standard server build passed; emitted PostgreSQL/local-startup modules were byte-identical to the tested modules. This qualifies the owner-authorized project-branch implementation; it is not a published package or a release merged to main.
+
+Initial failures were retained: PostgreSQL 187 PASS / 18 FAIL exposed an obsolete ep_-prefix assumption in retirement function inventory, an old-name fault-injection matcher, and missing explicit test CA configuration. The final full rerun above retains the original authority, uncertainty, TLS and recovery assertions. An earlier focused date test exposed PostgreSQL extended-year literal syntax; explicit UTC BC/extended-year encoding now passes native boundary/ordering tests.

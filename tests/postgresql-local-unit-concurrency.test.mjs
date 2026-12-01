@@ -90,11 +90,11 @@ test('actual PostgreSQL deadlock involving a bounded unit has a confirmed abort 
   const column = f.inventory._layouts[0]._fields.find(field => field._name === '_id')._column;
   const sql = `SELECT * FROM xpell73."${f.inventory._layouts[0]._table}" WHERE "${column}"=$1 FOR UPDATE`;
   const locker = await f.client(); await locker.query('BEGIN ISOLATION LEVEL SERIALIZABLE');
-  await locker.query(sql, [Buffer.from(ids[1])]);
+  await locker.query(sql, [ids[1]]);
   const worker = await actor(t, f, { pause: 'after_lock_1', unit: unit(...rows.map(row => ({ _entity: 'effects', _id: row._id,
     _expect: row, _update: { amount: 2 } })).reverse()) });
   const result = worker.start(); await worker.checkpoint;
-  const outside = locker.query(sql, [Buffer.from(ids[0])]).then(() => ({ ok: true }), e => ({ code: e.code }))
+  const outside = locker.query(sql, [ids[0]]).then(() => ({ ok: true }), e => ({ code: e.code }))
     .then(async r => { await locker.query('ROLLBACK'); return r; });
   await waitFor(t, async () => (await f.admin.query("SELECT 1 FROM pg_stat_activity WHERE pid=$1 AND wait_event_type='Lock'", [locker.processID])).rowCount === 1);
   await worker.release(); const [r, other] = await Promise.all([result, outside]);

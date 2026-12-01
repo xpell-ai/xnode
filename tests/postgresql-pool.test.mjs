@@ -88,7 +88,7 @@ test('connection loss between actual writes rolls back; lost COMMIT acknowledgem
   const original = Client.prototype.query; let interrupted = false;
   Client.prototype.query = function(...args) {
     const result = original.apply(this, args);
-    if (!interrupted && typeof args[0] === 'string' && args[0].startsWith('UPDATE "xpell73"."ep_')) {
+    if (!interrupted && typeof args[0] === 'string' && args[0].startsWith('UPDATE "xpell73".' + quote(f.inventory._layouts[0]._table))) {
       interrupted = true;
       return Promise.resolve(result).then(async () => { await f.admin.query('SELECT pg_terminate_backend($1)', [this.processID]); throw new Error('synthetic precommit connection loss'); });
     }

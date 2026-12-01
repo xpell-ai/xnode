@@ -97,9 +97,10 @@ async function authorities(client: Client, o: Authority, retired: boolean) {
     const relations = (await client.query(`SELECT c.oid,c.relname,c.relowner,c.relkind,c.relpersistence,
         pg_has_role(current_user,c.relowner,'MEMBER') AS maintained FROM pg_class c
         JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relkind IN ('r','p','f','v','m','S') ORDER BY c.relname`, [o._connection._schema])).rows;
-    const expected = (await client.query(`SELECT table_name FROM ${ns(o._connection,"ep_entities")} ORDER BY table_name`)).rows.map(r => r.table_name);
+    const business = (await client.query(`SELECT table_name FROM ${ns(o._connection,"ep_entities")} ORDER BY table_name`)).rows.map(r => r.table_name);
+    const expected = [...business];
     expected.push("ep_store","ep_entities","ep_migrations","ep_fence",...(o._connection._expected_schema_version===4?RECOVERY_TABLES:[])); expected.sort();
-    if (canonicalJSON(relations.map(r => r.relname)) !== canonicalJSON(expected) ||
+    if (canonicalJSON(relations.map(r => r.relname).sort()) !== canonicalJSON(expected) ||
         relations.some(r => r.relkind !== "r" || r.relpersistence !== "p")) throw denied();
     const administrator = (await client.query(`SELECT r.oid,r.rolsuper,r.rolcreatedb,r.rolcreaterole,r.rolreplication,r.rolbypassrls,
         EXISTS(SELECT 1 FROM pg_auth_members m WHERE m.roleid=r.oid OR m.member=r.oid) AS member,
@@ -118,7 +119,7 @@ async function authorities(client: Client, o: Authority, retired: boolean) {
     }
     const functions=(await client.query(`SELECT p.proname,p.proowner,p.prosecdef FROM pg_proc p
         JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=$1`,[o._connection._schema])).rows;
-    const expectedFunctions=expected.filter(name=>name.startsWith("ep_")&&!['ep_store','ep_entities','ep_migrations','ep_fence',...RECOVERY_TABLES].includes(name))
+    const expectedFunctions=business
         .flatMap(name=>["g_","u_"].map(prefix=>prefix+digest(name).slice(0,48))).concat(o._connection._expected_schema_version===4?[...RECOVERY_FUNCTIONS]:[]).sort();
     if(canonicalJSON(functions.map(f=>f.proname).sort())!==canonicalJSON(expectedFunctions)||
         functions.some(f=>f.proowner!==administrator.oid||f.prosecdef))throw denied();

@@ -2,7 +2,15 @@
 
 The additive [P2 local-unit contract](./postgresql-entity-local-unit-p2.md) qualifies negotiated bounded units and explicit metadata v3 fence consumption. P1-only atomic-capability statements below describe the accepted baseline; unrestricted transactions/raw clients remain unsupported. Production ownership issuance is deferred to P3.
 
-Status: implementation candidate; owner acceptance and merge pending. The narrow owner-approved Unicode compatibility exception below is part of this candidate contract. This contract extends [EntityProvider Portable V1](./entity-provider-portable-v1.md). It adds generic PostgreSQL row persistence, not an ORM or an application-specific repository. Existing hosts without PostgreSQL native options keep their existing provider defaults and SQLite behavior.
+Status: owner-authorized implementation on the PostgreSQL project integration branch; merge to main and package publication remain separate approvals. The narrow owner-approved Unicode compatibility exception below is part of this candidate contract. This contract extends [EntityProvider Portable V1](./entity-provider-portable-v1.md). It adds generic PostgreSQL row persistence, not an ORM or an application-specific repository. Existing hosts without PostgreSQL native options keep their existing provider defaults and SQLite behavior.
+
+## Current physical layout: conventional relational storage
+
+The 30 November 2026 relational correction uses `postgresql-relational-v1`. Logical entity and field names are preserved as safely quoted physical SQL identifiers wherever valid and unambiguous. A complete normalized scope inventory determines naming before initialization; colliding scopes use readable app/env-qualified names, and only overlength, reserved or still-colliding names receive an exceptional bounded mapping. The full identity and actual table name remain verified in metadata. Logical field names take precedence over internal technical names.
+
+Business columns are authoritative. There is no provider-owned complete `_json` document. `_row_key` remains a private UUID row key; `_xpell_absent` is a validated text array containing only omitted field names, preserving omitted versus explicitly null fields. Internal names are relocated deterministically if a logical field uses them. No SQL views emulate physical tables.
+
+This is a new-store layout, not an automatic conversion. Logical definitions and metadata migration SQL/checksums v1-v4 are unchanged. Its distinct layout/inventory/DDL fingerprints reject the historical document layout. Do not initialize, repair, adopt or convert an existing database at ordinary startup. Existing backups are not silently treated as the new layout.
 
 ## Native configuration and placement
 
@@ -83,20 +91,27 @@ Hashes serve distinct purposes: canonical logical-definition/layout/inventory ha
 
 Protection flags and index option flags must be Boolean, and `_id` must use String or ObjectId; unsupported schema flags/types reject explicitly.
 
-The authoritative record is the normalized JSON serialization in TEXT. It is not converted through JSONB. Optional absence and explicit null remain distinct in JSON even when both project to SQL NULL. Arrays/objects retain existing JSON round-trip behavior; no nested query language, native PG-array mapping or inferred nested-field schema is introduced.
+The authoritative record is reconstructed from its native relational columns and explicit absence metadata. Required and immutable fields, defaults and supported field-level enums retain existing logical behavior. Nested `_index._enum` remains opaque E2 metadata. Ordinary reads, bounded units, receipts and native snapshots use the same decoder; no complete record text is stored alongside the columns.
 
-| Logical type | Projection / behavior |
+| Logical type | Physical representation / behavior |
 | --- | --- |
-| String/ObjectId/legacy `_id` | BYTEA key using fixed versioned WTF-8, including embedded NUL and lone UTF-16 surrogates; original string retained in JSON; SQLite exception below applies |
-| Date/timestamps | Same ISO UTC millisecond string as existing normalization, projected as bytes; no implicit pg timestamp parser/timezone conversion |
-| Number | Finite JS binary64 / DOUBLE PRECISION; reject NaN/Infinity and values normalized to them; preserve finite fractions and declared bounds |
-| Boolean | Native BOOLEAN with existing accepted Boolean normalization |
-| Array/Object | JSON document plus serialized projection for required/immutable guards; unsupported indexed arrays/objects reject |
-| Hash | Existing bcrypt policy, cost 10 and pre-hashed-prefix behavior; prepare outside write transaction; verify at most 25 candidates and redact Hash fields in verification results |
+| String/ObjectId | TEXT COLLATE "C"; preserve existing string IDs without UUID coercion |
+| Date/timestamps | TIMESTAMPTZ(3); explicit epoch-millisecond read projection, normalized ISO UTC application values |
+| Number | finite DOUBLE PRECISION, retaining JS binary64 and existing declared bounds |
+| Boolean | native BOOLEAN |
+| Array/Object | native JSONB with array/object type checks; preserve array order and canonical logical values |
+| Hash | TEXT containing the existing bcrypt result; unchanged preparation, candidate bound and redaction |
+| Optional absent / null | SQL NULL plus validated `_xpell_absent` membership distinguishes the two logical shapes |
 
-Unrecognized top-level fields reject explicitly. Required/default/enum/pattern/length normalization follows the declared supported schema; update rejects immutable or null/undefined update fields. Financial safe-integer arithmetic remains the consuming application's contract; no suffix-based BIGINT conversion, new currency arithmetic or parseFloat of PG bigint/numeric results is introduced. Exact count text is converted only within the JS safe-integer range.
+Every omitted field must be optional and have a null column. Unknown/duplicate absence names, null array members and non-null omitted values fail closed. Immutable guards include presence changes and the internal row identity. Ordinary scalar columns remain readable through SQL. Qualified business writes still require existing provider authorization, ownership/fencing and transaction policy; direct SQL inspection does not issue that authority.
 
-### Unicode compatibility exception
+Native text/JSONB reject embedded NUL and unpaired UTF-16 surrogates explicitly, including nested JSON strings/keys, before persistence. No replacement encoding or truncation handles these cases. Unsupported non-JSON/lossy nested input also rejects explicitly. JSONB object member order is not an application guarantee; the existing canonical full-record comparison and business hash remain unchanged. JSON arrays retain order. SQLite behavior is unchanged.
+
+Dates must fit both JS Date and PostgreSQL's finite native timestamp range and roundtrip at millisecond precision; unsupported dates return VALUE_RANGE. ISO year zero/BC and extended positive years are explicitly encoded for PostgreSQL. Portable filters/sort retain normalized ISO string comparison, including extended years; ad hoc SQL operates on the native timestamps. Number fields do not infer BIGINT/NUMERIC from names. Financial safe-integer subunit checks remain the consumer's existing contract; no new monetary arithmetic or rounding is introduced.
+
+### Historical P1 Unicode compatibility exception
+
+The historical document layout below is retained as prior qualification evidence. The current relational layout instead rejects NUL/unpaired surrogates as explicitly approved on 30 November 2026; it does not claim the previous exceptional-string storage contract or relabel its deferred tests as new passes.
 
 On 25 November 2026, the accountable owner explicitly deferred SQLite equality/order/uniqueness parity **only for string keys containing unpaired UTF-16 surrogate code units**. Native better-sqlite3 12.11.1 encodes these differently across the qualified Node22/24 versions. This is a recorded compatibility exception, not a SQLite fix or a cross-backend migration guarantee.
 
@@ -112,7 +127,7 @@ Pagination remains SQL-side `_skip`/`_limit` with default limit 100000, exact in
 
 Every write is one bounded SERIALIZABLE transaction on one checked-out client. Required scalar projections, finite numeric bounds, primary physical row keys, native unique scalar indexes where bounded, immutable projections and append-only guards are enforced in PostgreSQL as applicable. Public identity remains logical `_id`; an internal UUID row key is never returned as record identity.
 
-Unbounded byte keys use a fixed-width SHA-256 expression index for candidate lookup. A database constraint trigger then compares the full byte values; digest equality alone never establishes uniqueness. Every native insert/update/delete must be SERIALIZABLE with synchronous_commit on. SSI protects concurrent absent-value checks; duplicate or conflicting writers abort as a whole. Tests inject a constant digest into the otherwise same native guard, proving distinct full values remain distinct and concurrent duplicates cannot both commit. No input is truncated to fit a B-tree, and no process-local uniqueness cache substitutes for database enforcement. Range queries may scan full projections; no unmeasured performance guarantee is made.
+Unbounded indexed TEXT keys retain a fixed-width SHA-256 candidate lookup and full TEXT COLLATE "C" equality in the database uniqueness guard. Small derived BYTEA digest columns are computed by the existing BEFORE write trigger using fixed UTF8 encoding, then indexed with ordinary B-trees; they are never authoritative field values. PostgreSQL marks convert_to/textsend STABLE, so an invalid immutable expression-index promise is not used. Bounded text with an enforced safe byte ceiling, Numbers, Booleans and Dates use ordinary native indexes/unique indexes. Native writes remain SERIALIZABLE with synchronous_commit on; SSI protects concurrent absent-value checks. Injected constant-digest tests continue to prove distinct full values are accepted and duplicate writers cannot both commit. No arbitrary cap or truncated equality substitutes for the unbounded logical contract.
 
 Append-only UPDATE/DELETE rejection persists in triggers, with runtime TRUNCATE/DDL/trigger privileges withheld. All document/projection/index changes in an operation commit together. No client results or manager success notifications precede confirmed commit. There are no hidden retries.
 
