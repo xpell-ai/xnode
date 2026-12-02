@@ -1,5 +1,9 @@
 # Changelog
 
+## [2.1.0] — Unreleased candidate
+
+Includes the reviewed SQLite, Wormholes and XNet host-side lifecycle changes. Uses File Service 2.1.0 in this release train.
+
 ## [2.0.8] — 2026-11-13 (unreleased candidate)
 
 - Compared with public 2.0.7 declarations: add structured AI messages/tools, _continuation_ref, optional generation recovery and document extraction contracts.
