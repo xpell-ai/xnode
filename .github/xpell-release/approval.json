@@ -4,5 +4,6 @@
   "privateRepository": false,
   "manifestSHA256": "873e40f9716e7edcc01d73816219e7af8b93c742eeb93faf1c3d44fafecf90c6",
   "indexSHA256": "9b21cbabd5d5d2a0048db53e3a5d8bcd8b21e02816e26ebb03494df1479bf600",
-  "releaseEnabled": false
+  "releaseEnabled": false,
+  "vaultBindingSHA256": "f49029c811f99b78391d631cb4659c6f1b3152e1d1b11406f3a002437b6a0136"
 }
