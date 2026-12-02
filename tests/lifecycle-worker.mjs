@@ -4,7 +4,7 @@ import { mkdirSync, existsSync } from 'node:fs';
 import http from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { XNode, XModule, WHWSClient, _x, _xd, wsGetConnections, Settings } from '../dist/index.js';
-import { SQLiteXNetStore, createXNetWormholesHost } from '../../modules/xnet/dist/server/index.js';
+import { SQLiteXNetStore, createXNetWormholesHost } from '../../xnet/dist/server/index.js';
 
 let node, host, store, config, server, starting;
 let now = 1_000_000;
