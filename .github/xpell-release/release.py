@@ -1,0 +1,244 @@
+"""Verify and publish one or more pre-sealed Xpell packages through owning repositories."""
+import base64
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from urllib.error import HTTPError
+from urllib.parse import quote, urlencode, urlparse
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+REGISTRY = "https://registry.npmjs.org"
+AUDIENCE = "npm:registry.npmjs.org"
+WORKFLOW = ".github/workflows/xpell-npm-publish.yml"
+ENVIRONMENT = "npm-release"
+NODE = "v24.23.0"
+NPM = "11.21.3"
+APPROVER = "fridman-tamir"
+
+
+class StopRelease(RuntimeError):
+    """End the release without retrying a write."""
+
+
+def require(condition, message):
+    if not condition:
+        raise StopRelease(message)
+
+
+def digest(data, algorithm="sha256"):
+    return hashlib.new(algorithm, data).hexdigest()
+
+
+def repo_path(url):
+    require(isinstance(url, str), "package repository.url is absent")
+    parsed = urlparse(url.removeprefix("git+"))
+    path = parsed.path.removeprefix("/").removesuffix(".git")
+    require(parsed.scheme == "https" and parsed.netloc == "github.com" and
+            not parsed.params and not parsed.query and not parsed.fragment and
+            re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", path), "package repository.url is invalid")
+    return path
+
+
+def verify_archive(path, row):
+    data = path.read_bytes()
+    require(len(data) == row["bytes"] and digest(data) == row["sha256"] and
+            digest(data, "sha512") == row["sha512"], "approved archive checksum mismatch")
+    sri = "sha512-" + base64.b64encode(hashlib.sha512(data).digest()).decode()
+    require(sri == row["integrity"], "archive SRI mismatch")
+    with tarfile.open(path, "r:gz") as tar:
+        meta = json.load(tar.extractfile("package/package.json"))
+    require((meta["name"], meta["version"], meta["license"]) ==
+            (row["package"], row["version"], "MIT"), "packed metadata mismatch")
+    require(not meta.get("private") and meta.get("publishConfig", {}).get("access", "public") == "public",
+            "archive publish visibility mismatch")
+    return repo_path(meta["repository"]["url"])
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def read(url, host, limit, headers=None, *, allow_missing=False):
+    parsed = urlparse(url)
+    require(parsed.scheme == "https" and parsed.netloc == host, "unexpected request destination")
+    req = Request(url, headers={"Cache-Control":"no-cache", **(headers or {})})
+    try:
+        with build_opener(NoRedirect).open(req, timeout=20) as response:
+            data = response.read(limit+1)
+    except HTTPError as error:
+        if error.code == 404 and allow_missing:
+            return None
+        raise StopRelease(f"{host} returned HTTP {error.code}") from None
+    require(len(data) <= limit, "response exceeds approved size")
+    return data
+
+
+def packument(row, audit_tag, state, expected_archive=None):
+    package = row["package"]
+    endpoint = REGISTRY+"/"+quote(package, safe="@")
+    data = json.loads(read(endpoint, "registry.npmjs.org", 16_000_000,
+                           {"Accept":"application/vnd.npm.install-v1+json"}))
+    version = row["version"]
+    tags = data["dist-tags"]
+    require(data["name"] == package and {k:v for k,v in tags.items() if k != audit_tag} == row["distTags"],
+            f"{package} existing dist-tags changed")
+    require(tags.get(audit_tag) in (None, version), f"{package} audit tag points to another version")
+    if state == "vacant":
+        require(audit_tag not in tags and version not in data["versions"], f"{package} is already visible")
+        return None
+    if version in data["versions"]:
+        require(data["versions"][version]["dist"]["integrity"] == row["integrity"],
+                f"{package} packument integrity differs from the approved archive")
+    raw = read(endpoint+"/"+version, "registry.npmjs.org", 2_000_000, allow_missing=True)
+    exact = json.loads(raw) if raw else None
+    if exact is not None:
+        require((exact["name"], exact["version"]) == (package, version) and
+                exact["dist"]["integrity"] == row["integrity"], f"{package} exact version metadata mismatch")
+    if exact is None or tags.get(audit_tag) != version or version not in data["versions"]:
+        return None
+    url = exact["dist"]["tarball"]
+    require(urlparse(url).path == f"/{package}/-/{row['filename'].removeprefix('xpell-')}",
+            f"{package} tarball URL does not match the approved package")
+    data = read(url, "registry.npmjs.org", row["bytes"])
+    require(len(data) == row["bytes"] and digest(data) == row["sha256"] and
+            digest(data,"sha512") == row["sha512"], f"{package} public artifact checksum mismatch")
+    if expected_archive is not None:
+        require(data == expected_archive.read_bytes(), f"{package} registry bytes differ from the approval")
+    return {"package":package,"version":version,"distTags":tags,"dist":exact["dist"],"sha256":digest(data),
+            "sha512":digest(data,"sha512")}
+
+
+def readback(row, audit_tag, expected_archive):
+    end = time.monotonic()+900
+    while True:
+        started = time.monotonic()
+        if started > end-60:
+            break
+        result = packument(row, audit_tag, "published", expected_archive)
+        if result:
+            return result
+        wait = started+60-time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+    raise StopRelease(f"{row['package']} registry readback did not converge")
+
+
+def verify_dispatch(config, inputs, env, event):
+    repo = config["repository"]
+    require(env.get("GITHUB_REPOSITORY") == repo and env.get("GITHUB_REF") == "refs/heads/main" and
+            env.get("GITHUB_WORKFLOW_REF") == f"{repo}/{WORKFLOW}@refs/heads/main",
+            "job is outside the approved owning repository and workflow ref")
+    require(env.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and env.get("GITHUB_RUN_ATTEMPT") == "1" and
+            env.get("GITHUB_ACTOR") == env.get("GITHUB_TRIGGERING_ACTOR") == APPROVER and
+            event["sender"]["login"] == APPROVER and
+            event["repository"]["private"] == config["privateRepository"], "unexpected dispatcher, visibility, or rerun")
+    require(re.fullmatch(r"[0-9a-f]{40}", inputs["vault_commit"]) and
+            re.fullmatch(r"[0-9a-f]{40}", inputs["workflow_commit"]) and
+            inputs["workflow_commit"] == env.get("GITHUB_SHA") and
+            re.fullmatch(r"[0-9a-f]{32}", inputs["activation_id"]), "activation refs are invalid")
+    deadline = int(inputs["deadline_epoch"])
+    require(0 < deadline-time.time() <= 3600, "activation expired or exceeds the one-hour window")
+
+
+def verify_claims(claims, env, config):
+    repo = config["repository"]
+    wf_ref = f"{repo}/{WORKFLOW}@refs/heads/main"
+    require(claims.get("repository") == repo and claims.get("workflow_ref") == wf_ref and
+            claims.get("job_workflow_ref", wf_ref) == wf_ref and claims.get("ref") == "refs/heads/main" and
+            claims.get("sha") == env["GITHUB_SHA"] and claims.get("event_name") == "workflow_dispatch" and
+            claims.get("aud") == AUDIENCE and claims.get("runner_environment") == "github-hosted" and
+            claims.get("environment") == ENVIRONMENT,
+            "OIDC claims do not match the expected owning-repository caller")
+
+
+def read_claims(env, config):
+    # npm acquires its own signed token. This probe records only that the caller claims matched.
+    request_url = env["ACTIONS_ID_TOKEN_REQUEST_URL"]
+    parsed = urlparse(request_url)
+    require(parsed.scheme == "https" and parsed.hostname and
+            parsed.hostname.endswith(".actions.githubusercontent.com"), "unexpected GitHub OIDC issuer endpoint")
+    data = read(request_url+("&" if parsed.query else "?")+urlencode({"audience":AUDIENCE}),
+                parsed.netloc, 16_384, {"Authorization":"Bearer "+env["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
+    b64 = json.loads(data)["value"].split(".")[1]
+    claims = json.loads(base64.urlsafe_b64decode(b64+"="*(-len(b64)%4)))
+    verify_claims(claims, env, config)
+    print("Verified GitHub-hosted owning-workflow OIDC claims without logging the token.", flush=True)
+
+
+def vault_file(vault, ref, relative, token, max_length):
+    require(re.fullmatch(r"xpell-ai/[a-zA-Z0-9_.-]+", vault), "invalid dedicated vault repository")
+    url = f"https://api.github.com/repos/{vault}/contents/{relative}?"+urlencode({"ref":ref})
+    return read(url, "api.github.com", max_length, {
+        "Accept":"application/vnd.github.raw+json",
+        "Authorization":"Bearer "+token,
+        "X-GitHub-Api-Version":"2026-03-10",
+    })
+
+
+def worker(config_path, inputs, env):
+    config = json.loads(config_path.read_text())
+    require(config.get("releaseEnabled") is True, "publication is disabled in this review candidate")
+    event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text())
+    verify_dispatch(config, inputs, env, event)
+    vault, token = env["XPELL_RELEASE_VAULT"], env["XPELL_VAULT_TOKEN"]
+    index_bytes = vault_file(vault, inputs["vault_commit"], "index.json", token, 750_000)
+    require(digest(index_bytes) == config["indexSHA256"], "vault index differs from the protected approval")
+    index = json.loads(index_bytes)
+    require(index["manifestSHA256"] == config["manifestSHA256"], "different release manifest approved")
+    rows = index["archives"]
+    matches = [i for i,row in enumerate(rows) if row["package"] == config["package"]]
+    require(len(matches) == 1, "package approval missing or ambiguous")
+    position = matches[0]
+    current = rows[position]
+    file_name = current["filename"]
+    require(re.fullmatch(r"xpell-[a-z0-9-]+-[0-9]+\.[0-9]+\.[0-9]+\.tgz",file_name), "invalid tarball name")
+    with tempfile.TemporaryDirectory(prefix="xpell-release-") as scratch:
+        work = Path(scratch)
+        archive = work/file_name
+        archive.write_bytes(vault_file(vault, inputs["vault_commit"], "archives/"+file_name, token, current["bytes"]))
+        packed_repo = verify_archive(archive, current)
+        require(packed_repo == config["repository"], f"{config['package']} archive repository.url does not match the caller")
+        for previous in rows[:position]:
+            require(packument(previous,index["auditTag"],"published") is not None,
+                    f"earlier SDK {previous['package']} is unavailable")
+        packument(current,index["auditTag"],"vacant")
+        verify_dispatch(config, inputs, env, event)
+        read_claims(env, config)
+        npm_env = {k:v for k,v in env.items() if
+                   not k.lower().startswith(("npm_", "node_auth_", "xpell_vault_")) and k not in {"NODE_OPTIONS","GH_TOKEN","GITHUB_TOKEN"}}
+        home = work/"home"
+        home.mkdir()
+        user_conf = home/"user.npmrc"
+        global_conf = home/"global.npmrc"
+        user_conf.touch()
+        global_conf.touch()
+        npm_env.update(HOME=str(home), NPM_CONFIG_USERCONFIG=str(user_conf), NPM_CONFIG_GLOBALCONFIG=str(global_conf),
+                       NPM_CONFIG_CACHE=str(work/"npm-cache"), NPM_CONFIG_UPDATE_NOTIFIER="false")
+        require(subprocess.check_output(["node","--version"],env=npm_env,cwd=work,text=True).strip() == NODE and
+                subprocess.check_output(["npm","--version"],env=npm_env,cwd=work,text=True).strip() == NPM,
+                "runner toolchain differs from the approved runtime")
+        command = ["npm","publish",str(archive),"--tag",index["auditTag"],"--access","public",
+                   "--registry",REGISTRY,"--ignore-scripts","--fetch-retries=0"]
+        if config["privateRepository"]:
+            command.append("--provenance=false")
+        print(f"Attempting a single OIDC publish for {current['package']}@{current['version']}.",flush=True)
+        subprocess.run(command,env=npm_env,cwd=work,check=True,timeout=180)
+
+
+if __name__ == "__main__":
+    try:
+        cwd = Path.cwd()
+        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+        worker(cwd/".github/xpell-release/approval.json", event["inputs"], os.environ)
+    except (StopRelease, KeyError, ValueError, subprocess.SubprocessError, OSError) as error:
+        print(f"Release stopped ({type(error).__name__}): {error}", file=sys.stderr)
+        sys.exit(1)

@@ -1,0 +1,54 @@
+name: Publish a sealed Xpell package
+run-name: Sealed npm activation ${{ inputs.activation_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      vault_commit:
+        description: Exact commit of the private release custody repository
+        required: true
+        type: string
+      workflow_commit:
+        description: Approved commit of this repository's workflow
+        required: true
+        type: string
+      activation_id:
+        description: Owner's release activation identifier
+        required: true
+        type: string
+      deadline_epoch:
+        description: Owner's release activation expiry in UTC epoch seconds
+        required: true
+        type: string
+
+permissions: {}
+concurrency:
+  group: xpell-npm-sealed-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && github.actor == 'fridman-tamir' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    environment: npm-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Read the reviewed workflow and archive approval
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/xpell-release
+      - name: Set up the approved Node and npm toolchain
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24.23.0
+          package-manager-cache: false
+      - name: Verify custody, identity, and registry state, then publish once
+        env:
+          XPELL_RELEASE_VAULT: ${{ vars.XPELL_RELEASE_VAULT }}
+          XPELL_VAULT_TOKEN: ${{ secrets.XPELL_VAULT_TOKEN }}
+        run: python3 .github/xpell-release/release.py
