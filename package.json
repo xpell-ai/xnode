@@ -105,7 +105,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/xpell-ai/xpell-node"
+    "url": "git+https://github.com/xpell-ai/xnode"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.13",
