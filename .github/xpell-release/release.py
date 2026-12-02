@@ -1,17 +1,19 @@
 """Verify and publish one or more pre-sealed Xpell packages through owning repositories."""
 import base64
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -22,15 +24,40 @@ ENVIRONMENT = "npm-release"
 NODE = "v24.23.0"
 NPM = "11.21.3"
 APPROVER = "fridman-tamir"
+JOB_SECONDS = 8 * 60
+PUBLISH_SECONDS = 180
+PUBLISH_MARGIN_SECONDS = 30
 
 
 class StopRelease(RuntimeError):
     """End the release without retrying a write."""
 
 
+class ReadUnavailable(StopRelease):
+    """A read-only request can be sampled again within its deadline."""
+
+
 def require(condition, message):
     if not condition:
         raise StopRelease(message)
+
+
+@contextmanager
+def bounded_until(deadline, message):
+    seconds = deadline - time.monotonic()
+    require(seconds > 0, message)
+    require(signal.getitimer(signal.ITIMER_REAL) == (0, 0), "a process deadline is already active")
+
+    def expired(signum, frame):
+        raise StopRelease(message)
+
+    old_handler = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old_handler)
 
 
 def digest(data, algorithm="sha256"):
@@ -77,7 +104,11 @@ def read(url, host, limit, headers=None, *, allow_missing=False):
     except HTTPError as error:
         if error.code == 404 and allow_missing:
             return None
+        if error.code in (429, 500, 502, 503, 504):
+            raise ReadUnavailable(f"{host} returned HTTP {error.code}") from None
         raise StopRelease(f"{host} returned HTTP {error.code}") from None
+    except (URLError, TimeoutError):
+        raise ReadUnavailable(f"{host} read unavailable") from None
     require(len(data) <= limit, "response exceeds approved size")
     return data
 
@@ -117,24 +148,52 @@ def packument(row, audit_tag, state, expected_archive=None):
             "sha512":digest(data,"sha512")}
 
 
-def readback(row, audit_tag, expected_archive):
+def readback(row, audit_tag, expected_archive, record=None):
     end = time.monotonic()+900
-    while True:
-        started = time.monotonic()
-        if started > end-60:
-            break
-        result = packument(row, audit_tag, "published", expected_archive)
-        if result:
-            return result
-        wait = started+60-time.monotonic()
-        if wait > 0:
-            time.sleep(wait)
-    raise StopRelease(f"{row['package']} registry readback did not converge")
+    message = f"{row['package']} registry readback did not converge"
+    with bounded_until(end, message):
+        while (started := time.monotonic()) < end:
+            observation = {"at": datetime.now(timezone.utc).isoformat()}
+            try:
+                result = packument(row, audit_tag, "published", expected_archive)
+            except ReadUnavailable as error:
+                result = None
+                observation.update(status="read-unavailable", detail=str(error))
+            except StopRelease as error:
+                if record:
+                    record({**observation, "status": "stopped", "detail": str(error)})
+                raise
+            else:
+                observation["status"] = "verified" if result else "pending"
+            if record:
+                record(observation)
+            if result:
+                return result
+            wait = min(started+60, end)-time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+    raise StopRelease(message)
+
+
+def prewrite_deadline(inputs):
+    sent = inputs.get("dispatch_epoch", "")
+    ends = inputs.get("deadline_epoch", "")
+    require(re.fullmatch(r"[0-9]{1,12}", sent) and re.fullmatch(r"[0-9]{1,12}", ends),
+            "publish timestamps are invalid")
+    now = time.time()
+    dispatched = int(sent)
+    require(dispatched <= now, "dispatch timestamp is in the future")
+    # A deadline measured from dispatch also counts queueing, checkout and tool setup.
+    hard_end = min(dispatched+JOB_SECONDS, int(ends))
+    remaining = hard_end-now-PUBLISH_SECONDS-PUBLISH_MARGIN_SECONDS
+    require(remaining > 0, "insufficient time for a single publish and shutdown margin")
+    return time.monotonic()+remaining
 
 
 def verify_dispatch(config, inputs, env, event):
     repo = config["repository"]
     require(env.get("GITHUB_REPOSITORY") == repo and env.get("GITHUB_REF") == "refs/heads/main" and
+            env.get("GITHUB_REF_PROTECTED") == "true" and
             env.get("GITHUB_WORKFLOW_REF") == f"{repo}/{WORKFLOW}@refs/heads/main",
             "job is outside the approved owning repository and workflow ref")
     require(env.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and env.get("GITHUB_RUN_ATTEMPT") == "1" and
@@ -187,51 +246,56 @@ def vault_file(vault, ref, relative, token, max_length):
 def worker(config_path, inputs, env):
     config = json.loads(config_path.read_text())
     require(config.get("releaseEnabled") is True, "publication is disabled in this review candidate")
+    require(inputs.get("mode") == "publish", "publish mode is required")
     event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text())
     verify_dispatch(config, inputs, env, event)
-    vault, token = env["XPELL_RELEASE_VAULT"], env["XPELL_VAULT_TOKEN"]
-    index_bytes = vault_file(vault, inputs["vault_commit"], "index.json", token, 750_000)
-    require(digest(index_bytes) == config["indexSHA256"], "vault index differs from the protected approval")
-    index = json.loads(index_bytes)
-    require(index["manifestSHA256"] == config["manifestSHA256"], "different release manifest approved")
-    rows = index["archives"]
-    matches = [i for i,row in enumerate(rows) if row["package"] == config["package"]]
-    require(len(matches) == 1, "package approval missing or ambiguous")
-    position = matches[0]
-    current = rows[position]
-    file_name = current["filename"]
-    require(re.fullmatch(r"xpell-[a-z0-9-]+-[0-9]+\.[0-9]+\.[0-9]+\.tgz",file_name), "invalid tarball name")
+    deadline = prewrite_deadline(inputs)
     with tempfile.TemporaryDirectory(prefix="xpell-release-") as scratch:
         work = Path(scratch)
-        archive = work/file_name
-        archive.write_bytes(vault_file(vault, inputs["vault_commit"], "archives/"+file_name, token, current["bytes"]))
-        packed_repo = verify_archive(archive, current)
-        require(packed_repo == config["repository"], f"{config['package']} archive repository.url does not match the caller")
-        for previous in rows[:position]:
-            require(packument(previous,index["auditTag"],"published") is not None,
-                    f"earlier SDK {previous['package']} is unavailable")
-        packument(current,index["auditTag"],"vacant")
-        verify_dispatch(config, inputs, env, event)
-        read_claims(env, config)
-        npm_env = {k:v for k,v in env.items() if
-                   not k.lower().startswith(("npm_", "node_auth_", "xpell_vault_")) and k not in {"NODE_OPTIONS","GH_TOKEN","GITHUB_TOKEN"}}
-        home = work/"home"
-        home.mkdir()
-        user_conf = home/"user.npmrc"
-        global_conf = home/"global.npmrc"
-        user_conf.touch()
-        global_conf.touch()
-        npm_env.update(HOME=str(home), NPM_CONFIG_USERCONFIG=str(user_conf), NPM_CONFIG_GLOBALCONFIG=str(global_conf),
-                       NPM_CONFIG_CACHE=str(work/"npm-cache"), NPM_CONFIG_UPDATE_NOTIFIER="false")
-        require(subprocess.check_output(["node","--version"],env=npm_env,cwd=work,text=True).strip() == NODE and
-                subprocess.check_output(["npm","--version"],env=npm_env,cwd=work,text=True).strip() == NPM,
-                "runner toolchain differs from the approved runtime")
+        with bounded_until(deadline, "pre-write budget expired before npm publish"):
+            vault, token = env["XPELL_RELEASE_VAULT"], env["XPELL_VAULT_TOKEN"]
+            index_bytes = vault_file(vault, inputs["vault_commit"], "index.json", token, 750_000)
+            require(digest(index_bytes) == config["indexSHA256"], "vault index differs from the protected approval")
+            index = json.loads(index_bytes)
+            require(index["manifestSHA256"] == config["manifestSHA256"], "different release manifest approved")
+            rows = index["archives"]
+            matches = [i for i,row in enumerate(rows) if row["package"] == config["package"]]
+            require(len(matches) == 1, "package approval missing or ambiguous")
+            position = matches[0]
+            current = rows[position]
+            file_name = current["filename"]
+            require(re.fullmatch(r"xpell-[a-z0-9-]+-[0-9]+\.[0-9]+\.[0-9]+\.tgz",file_name), "invalid tarball name")
+            archive = work/file_name
+            archive.write_bytes(vault_file(vault, inputs["vault_commit"], "archives/"+file_name, token, current["bytes"]))
+            packed_repo = verify_archive(archive, current)
+            require(packed_repo == config["repository"], f"{config['package']} archive repository.url does not match the caller")
+            for previous in rows[:position]:
+                require(packument(previous,index["auditTag"],"published") is not None,
+                        f"earlier SDK {previous['package']} is unavailable")
+            packument(current,index["auditTag"],"vacant")
+            read_claims(env, config)
+            npm_env = {k:v for k,v in env.items() if
+                       not k.lower().startswith(("npm_", "node_auth_", "xpell_vault_")) and k not in {"NODE_OPTIONS","GH_TOKEN","GITHUB_TOKEN"}}
+            home = work/"home"
+            home.mkdir()
+            user_conf = home/"user.npmrc"
+            global_conf = home/"global.npmrc"
+            user_conf.touch()
+            global_conf.touch()
+            npm_env.update(HOME=str(home), NPM_CONFIG_USERCONFIG=str(user_conf), NPM_CONFIG_GLOBALCONFIG=str(global_conf),
+                           NPM_CONFIG_CACHE=str(work/"npm-cache"), NPM_CONFIG_UPDATE_NOTIFIER="false")
+            require(subprocess.check_output(["node","--version"],env=npm_env,cwd=work,text=True).strip() == NODE and
+                    subprocess.check_output(["npm","--version"],env=npm_env,cwd=work,text=True).strip() == NPM,
+                    "runner toolchain differs from the approved runtime")
         command = ["npm","publish",str(archive),"--tag",index["auditTag"],"--access","public",
                    "--registry",REGISTRY,"--ignore-scripts","--fetch-retries=0"]
         if config["privateRepository"]:
             command.append("--provenance=false")
-        print(f"Attempting a single OIDC publish for {current['package']}@{current['version']}.",flush=True)
-        subprocess.run(command,env=npm_env,cwd=work,check=True,timeout=180)
+        verify_dispatch(config, inputs, env, event)
+        print(f"Checking the final time reserve for {current['package']}@{current['version']}.",flush=True)
+        prewrite_deadline(inputs)
+        require(time.monotonic() < deadline, "pre-write budget expired before npm publish")
+        subprocess.run(command,env=npm_env,cwd=work,check=True,timeout=PUBLISH_SECONDS)
 
 
 if __name__ == "__main__":

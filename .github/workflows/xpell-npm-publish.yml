@@ -4,6 +4,14 @@ run-name: Sealed npm activation ${{ inputs.activation_id }}
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: The coordinator's publish mode
+        required: true
+        type: string
+      dispatch_epoch:
+        description: Journaled dispatch time in UTC epoch seconds
+        required: true
+        type: string
       vault_commit:
         description: Exact commit of the private release custody repository
         required: true
@@ -28,7 +36,7 @@ concurrency:
 
 jobs:
   publish:
-    if: github.ref == 'refs/heads/main' && github.actor == 'fridman-tamir' && github.run_attempt == 1
+    if: inputs.mode == 'publish' && github.ref == 'refs/heads/main' && github.actor == 'fridman-tamir' && github.run_attempt == 1
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     environment: npm-release
