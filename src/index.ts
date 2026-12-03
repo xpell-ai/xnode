@@ -119,6 +119,13 @@ export type { PostgreSQLStoreEntity, PostgreSQLMaintenanceOptions } from "./XEnt
 export { resolve_entity_scope_identity } from "./XEntityManager/EntityScope.js";
 export type { EntityPhysicalIdentity, EntityStorageScope } from "./XEntityManager/EntityProvider.js";
 export { bindEntityLocalUnit } from "./XEntityManager/XEntityManager.js";
+export { initializeEntityMutationWitnessV1, bindEntityMutationWitnessV1 } from "./XEntityManager/XEntityManager.js";
+export { ENTITY_MUTATION_WITNESS_CAPABILITIES_V1, ENTITY_MUTATION_WITNESS_RUNTIME_V1 } from "./XEntityManager/EntityMutationWitness.js";
+export type { Guid, Sha256, Decimal64, WriterPolicyV1, MutationManifestV1, InstallTargetV1,
+    MutationInstallationV1, MutationObservationV1, MutationGuardV1, MutationInitializeOptionsV1,
+    MutationInitializationV1, MutationBindingOptionsV1, MutationDescriptorV1, MutationPageV1,
+    MutationErrorCodeV1, MutationFailureV1, MutationReplyV1, MutationReceiptV1, MutationCommitV1,
+    BoundEntityMutationWitnessV1 } from "./XEntityManager/EntityMutationWitness.js";
 export { bindEntityHistoricalImport } from "./XEntityManager/XEntityManager.js";
 export { ENTITY_HISTORICAL_IMPORT_CAPABILITIES, ENTITY_HISTORICAL_IMPORT_RUNTIME } from "./XEntityManager/EntityHistoricalImport.js";
 export type { EntityHistoricalImportManifest, EntityHistoricalImportBinding, EntityHistoricalImportUnit, BoundEntityHistoricalImport } from "./XEntityManager/EntityHistoricalImport.js";

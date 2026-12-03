@@ -30,6 +30,9 @@ import { getPostgreSQLRuntime } from "./PostgreSQLRuntime.js";
 import type { PostgreSQLOwnerOptions } from "./PostgreSQLOwnership.js";
 import { aliasHistoricalOwner } from "./EntityHistoricalOwner.js";
 import { openEntityHistoricalImport, type EntityHistoricalImportBinding, type BoundEntityHistoricalImport } from "./EntityHistoricalImport.js";
+import { refuseMutationInitializationV1, refuseMutationBindingV1, refuseMutationCommandV1,
+    type MutationInitializeOptionsV1, type MutationInitializationV1, type MutationBindingOptionsV1,
+    type BoundEntityMutationWitnessV1 } from "./EntityMutationWitness.js";
 import { localUnitError, localUnitHash, localUnitCanonical, freezeLocalUnitData, resolveLocalUnitDurability, resolveLocalUnitCapacity, resolveLocalUnitHashPolicy, validateLocalUnit,
     type EntityLocalUnitDurability, type EntityLocalUnitBinding, type BoundEntityLocalUnit, type EntityLocalUnitCapacity, type EntityLocalUnitHashAcknowledgement } from "./EntityLocalUnit.js";
 import { resolveNativeLocalUnitBackend, validateCommittedLocalUnitResult, type NativeLocalUnitBackend, type LocalUnitExecution } from "./EntityLocalUnitBackend.js";
@@ -54,6 +57,16 @@ export async function bindEntityHistoricalImport(options: EntityHistoricalImport
     const manager = _x.getModule("entity-manager");
     if (!(manager instanceof XEntityManager)) throw localUnitError("E_ENTITY_HISTORICAL_IMPORT_UNAVAILABLE");
     return manager.bindHistoricalImport(options);
+}
+
+/** Trusted bootstrap API. G1 validates input but issues no installation authority. */
+export async function initializeEntityMutationWitnessV1(options: MutationInitializeOptionsV1): Promise<MutationInitializationV1> {
+    return refuseMutationInitializationV1(options);
+}
+
+/** Opt-in native contract. No successful binding is available before G2 qualification. */
+export async function bindEntityMutationWitnessV1(options: MutationBindingOptionsV1): Promise<BoundEntityMutationWitnessV1> {
+    return refuseMutationBindingV1(options);
 }
 
 type EntityRegistryEntry = {
@@ -192,6 +205,14 @@ const XENTITY_MANAGER_OPS = {
 
 export class XEntityManager extends XModule {
 
+    // Private denial handlers: intentionally excluded from XENTITY_MANAGER_OPS/model discovery.
+    async _mutation_witness_begin(command: XCommand) { return refuseMutationCommandV1("begin", command); }
+    async _mutation_witness_read_next(command: XCommand) { return refuseMutationCommandV1("read-next", command); }
+    async _mutation_witness_seal(command: XCommand) { return refuseMutationCommandV1("seal", command); }
+    async _mutation_witness_commit(command: XCommand) { return refuseMutationCommandV1("commit", command); }
+    async _mutation_witness_cancel(command: XCommand) { return refuseMutationCommandV1("cancel", command); }
+    async _mutation_witness_close(command: XCommand) { return refuseMutationCommandV1("close", command); }
+
     static _name = "entity-manager";
     static _skill: XpellSkill = {
         _id: "entity-manager",
@@ -225,6 +246,13 @@ export class XEntityManager extends XModule {
     };
 
     static _ops = XENTITY_MANAGER_OPS;
+
+    override getCommandSkills() {
+        // Core also discovers underscore methods by reflection. Keep these six private there too.
+        const privateOps = new Set(["mutation-witness-begin", "mutation-witness-read-next", "mutation-witness-seal",
+            "mutation-witness-commit", "mutation-witness-cancel", "mutation-witness-close"]);
+        return super.getCommandSkills().filter(op => !privateOps.has(op._name));
+    }
 
     private _entities: Map<string, EntityRegistryEntry> = new Map();
     private readonly _provider_runtime_context: EntityProviderRuntimeContext;
