@@ -3,6 +3,7 @@ import base64
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -233,14 +234,47 @@ def read_claims(env, config):
     print("Verified GitHub-hosted owning-workflow OIDC claims without logging the token.", flush=True)
 
 
-def vault_file(vault, ref, relative, token, max_length):
-    require(re.fullmatch(r"xpell-ai/[a-zA-Z0-9_.-]+", vault), "invalid dedicated vault repository")
-    url = f"https://api.github.com/repos/{vault}/contents/{relative}?"+urlencode({"ref":ref})
-    return read(url, "api.github.com", max_length, {
-        "Accept":"application/vnd.github.raw+json",
+def vault_read(path, token, max_length, accept):
+    return read(f"https://api.github.com/{path}", "api.github.com", max_length, {
+        "Accept":accept,
         "Authorization":"Bearer "+token,
         "X-GitHub-Api-Version":"2026-03-10",
     })
+
+
+def verify_vault_binding(raw, token, approved_digest):
+    require(isinstance(raw,str) and 0 < len(raw) <= 1024, "missing or oversized vault binding")
+    try:
+        binding = json.loads(raw)
+    except ValueError:
+        raise StopRelease("malformed vault binding") from None
+    require(isinstance(binding,dict) and set(binding) == {"fullName","repositoryId","ownerId","nonce"},
+            "invalid vault binding fields")
+    name, repo_id, owner_id, nonce = (binding[key] for key in ("fullName","repositoryId","ownerId","nonce"))
+    require(isinstance(name,str) and re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", name) and
+            name.split("/")[1] not in (".","..") and
+            all(type(value) is int and value > 0 for value in (repo_id,owner_id)) and
+            isinstance(nonce,str) and re.fullmatch(r"[0-9a-f]{64}", nonce), "invalid vault identity")
+    canonical = json.dumps(binding,sort_keys=True,separators=(",",":")).encode("utf-8")
+    require(isinstance(approved_digest,str) and re.fullmatch(r"[0-9a-f]{64}", approved_digest) and
+            hmac.compare_digest(digest(canonical),approved_digest), "vault differs from the protected binding")
+    require(isinstance(token,str) and bool(token.strip()), "vault installation token is missing")
+
+    result = json.loads(vault_read("installation/repositories?per_page=2",token,128_000,"application/vnd.github+json"))
+    require(isinstance(result,dict) and type(result.get("total_count")) is int and result["total_count"] == 1 and
+            isinstance(result.get("repositories"),list) and len(result["repositories"]) == 1,
+            "vault token must be scoped to exactly one repository")
+    repo = result["repositories"][0]
+    require(isinstance(repo,dict) and repo.get("id") == repo_id and repo.get("full_name") == name and
+            repo.get("private") is True and isinstance(repo.get("owner"),dict) and
+            repo["owner"].get("id") == owner_id and repo["owner"].get("login") == name.split("/")[0] and
+            repo["owner"].get("type") == "User", "installation repository differs from the approved private vault")
+    return name
+
+
+def vault_file(vault, ref, relative, token, max_length):
+    path = f"repos/{vault}/contents/{relative}?"+urlencode({"ref":ref})
+    return vault_read(path,token,max_length,"application/vnd.github.raw+json")
 
 
 def worker(config_path, inputs, env):
@@ -253,7 +287,8 @@ def worker(config_path, inputs, env):
     with tempfile.TemporaryDirectory(prefix="xpell-release-") as scratch:
         work = Path(scratch)
         with bounded_until(deadline, "pre-write budget expired before npm publish"):
-            vault, token = env["XPELL_RELEASE_VAULT"], env["XPELL_VAULT_TOKEN"]
+            token = env.get("XPELL_VAULT_TOKEN")
+            vault = verify_vault_binding(env.get("XPELL_VAULT_BINDING"),token,config.get("vaultBindingSHA256"))
             index_bytes = vault_file(vault, inputs["vault_commit"], "index.json", token, 750_000)
             require(digest(index_bytes) == config["indexSHA256"], "vault index differs from the protected approval")
             index = json.loads(index_bytes)

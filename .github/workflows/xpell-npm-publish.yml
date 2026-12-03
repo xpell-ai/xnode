@@ -57,6 +57,6 @@ jobs:
           package-manager-cache: false
       - name: Verify custody, identity, and registry state, then publish once
         env:
-          XPELL_RELEASE_VAULT: ${{ vars.XPELL_RELEASE_VAULT }}
+          XPELL_VAULT_BINDING: ${{ secrets.XPELL_VAULT_BINDING }}
           XPELL_VAULT_TOKEN: ${{ secrets.XPELL_VAULT_TOKEN }}
         run: python3 .github/xpell-release/release.py
