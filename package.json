@@ -1,6 +1,6 @@
 {
   "name": "@xpell/node",
-  "version": "2.0.8",
+  "version": "2.1.0",
   "publishConfig": {
     "access": "public"
   },
@@ -107,7 +107,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/xpell-ai/xpell-node"
+    "url": "git+https://github.com/xpell-ai/xnode"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.13",

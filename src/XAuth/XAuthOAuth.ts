@@ -199,10 +199,17 @@ export async function resolveXAuthOAuthClient(
   };
 }
 
-export function createXAuthOAuthPendingRequest(
-  request: XAuthOAuthAuthorizeRequest,
-): XAuthOAuthPendingRequest {
+export function hasXAuthOAuthPendingCapacity(maximum: number): boolean {
   cleanupOAuthStores();
+  return pending_requests.size < maximum;
+}
+
+export function createXAuthOAuthPendingRequest(
+  request: XAuthOAuthAuthorizeRequest, maximum = Infinity,
+): XAuthOAuthPendingRequest {
+  if (!hasXAuthOAuthPendingCapacity(maximum)) {
+    throw new XAuthOAuthError("temporarily_unavailable", "OAuth is temporarily unavailable.", 429);
+  }
   const request_id = randomBase64Url(32);
   const pending = {
     ...request,
@@ -336,6 +343,29 @@ export async function revokeXAuthOAuthToken(
   });
 
   return { _ok: true };
+}
+
+/**
+ * Run a short host operation while a matching OAuth grant is active.
+ * The callback shares the refresh/revocation queue and must not call either operation.
+ */
+export function withActiveXAuthOAuthGrant<T>(
+  grant: Pick<XAuthOAuthRefreshTokenRecord, "grant_id" | "family_id" | "client_id" | "user_id" | "account_id" | "resource" | "issuer"> &
+    { required_scope: string },
+  use: () => Promise<T>,
+): Promise<T | undefined> {
+  return runOAuthRefreshStoreTransaction(async () => {
+    const records = await findRefreshTokenFamilyRecords(grant.family_id);
+    const now = nowSeconds();
+    const active = records.some((record) =>
+      record.grant_id === grant.grant_id && record.client_id === grant.client_id &&
+      record.user_id === grant.user_id && record.account_id === grant.account_id &&
+      record.resource === grant.resource && record.issuer === grant.issuer &&
+      !record.revoked_at && !record.used_at && !record.replaced_by &&
+      dateToSeconds(record.expires_at) > now && dateToSeconds(record.grant_expires_at) > now &&
+      record.scopes.includes(grant.required_scope));
+    return active ? use() : undefined;
+  });
 }
 
 export async function listXAuthOAuthRefreshTokenRecordsForTests(): Promise<XAuthOAuthRefreshTokenRecord[]> {

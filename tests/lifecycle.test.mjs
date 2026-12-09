@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import path from 'node:path';
-import { fixture } from '../../modules/xnet/tests/fixtures.mjs';
+import { fixture } from '../../xnet/tests/fixtures.mjs';
 
 async function actor(cleanups, script, input, finish = 'finish') {
   const child = fork(script, [], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
@@ -53,7 +53,7 @@ async function environment(t, mode) {
   const e = { f, input, get server() { return server; },
     async restart() { server = await actor(cleanup, new URL('./lifecycle-worker.mjs', import.meta.url), { ...input, now }); },
     async client(i) {
-      const client = await actor(cleanup, new URL('../../modules/xnet/tests/transport-worker.mjs', import.meta.url), {
+      const client = await actor(cleanup, new URL('../../xnet/tests/transport-worker.mjs', import.meta.url), {
         role: 'client', ledger: path.join(f.dir, `target-${i}.sqlite`), address: f.addresses[i],
         url: `ws://127.0.0.1:${server.ready.address.port}/wh/v2`, token: input.tokens[i], now }, 'stop');
       clients[i] = client; return client;

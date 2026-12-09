@@ -14,6 +14,7 @@ import express from "express";
 import type { Express, NextFunction, Request, Response } from "express";
 import cors from "cors";
 import enforce from "express-sslify";
+import { OAuthMCPAdmission, OAUTH_MCP_MAX_PENDING } from "./OAuthMCPAdmission.js";
 
 import { _x, _xlog } from "@xpell/core";
 import { _xu } from "@xpell/node-core";
@@ -331,6 +332,8 @@ export type XWebSettings = {
   "http-port": number;
   "enable-ssl": boolean;
   "enable-wormhole": boolean;
+  /** Requests per minute for the opt-in GET /oauth/authorize guard. Defaults to 12. */
+  "oauth-authorize-requests-per-minute"?: number;
   "xapp-cors-origins": string[];
   "xapp-cors-allow-credentials": boolean;
   "ssl-settings": {
@@ -376,11 +379,23 @@ export class XWebServer {
   private _start_promise?: Promise<string>;
   private _stop_promise?: Promise<void>;
   private _stopping = false;
+  private _oauth_mcp_admission?: OAuthMCPAdmission;
 
   constructor() { }
 
   get _express_app() {
     return this._app;
+  }
+
+  protectOAuthMCP(path: string): void {
+    if (this._app !== undefined || this._oauth_mcp_admission) {
+      throw new Error("Configure OAuth/MCP admission once, before loading XWeb.");
+    }
+    this._oauth_mcp_admission = new OAuthMCPAdmission(path);
+  }
+
+  wrapOAuthMCP(handler: (request: Request, response: Response) => Promise<void>) {
+    return this._oauth_mcp_admission?.wrap(handler) ?? handler;
   }
 
   /* ---------------------------------------------------------------- */
@@ -426,11 +441,21 @@ export class XWebServer {
       }
     };
     this._app = express();
-    this._app.use(express.json({
+    const json = express.json({
       limit: XWEB_JSON_BODY_LIMIT,
       verify: preserveRawJsonBody,
-    }));
-    this._app.use(express.urlencoded({ extended: false, limit: XWEB_JSON_BODY_LIMIT }));
+    });
+    const form = express.urlencoded({ extended: false, limit: XWEB_JSON_BODY_LIMIT });
+    const admission = this._oauth_mcp_admission;
+    if (admission) {
+      admission.configureAuthorizeRateLimit(this._web_settings["oauth-authorize-requests-per-minute"]);
+      this._app.use(admission.admit);
+      this._app.use((request, response, next) => admission.handles(request) ? next() : json(request, response, next));
+      this._app.use((request, response, next) => admission.handles(request) ? next() : form(request, response, next));
+    } else {
+      this._app.use(json);
+      this._app.use(form);
+    }
     this._app.use(handleJsonBodyParserError);
     this._app.use(createXAppPackageTransferRouter({
       _work_folder: this._work_folder,
@@ -659,7 +684,7 @@ export class XWebServer {
         }));
     });
 
-    this._app.get(XAUTH_OAUTH_AUTHORIZATION_ENDPOINT, async (req, res) => {
+    this._app.get(XAUTH_OAUTH_AUTHORIZATION_ENDPOINT, this.wrapOAuthMCP(async (req, res) => {
       try {
         const oauth = this.resolveOAuthRouteContext(req);
         const normalized_request = normalizeXAuthOAuthAuthorizeRequest(
@@ -671,7 +696,8 @@ export class XWebServer {
           },
         );
         const client_request = await resolveXAuthOAuthClient(normalized_request);
-        const pending = createXAuthOAuthPendingRequest(client_request);
+        const pending = createXAuthOAuthPendingRequest(client_request,
+          this._oauth_mcp_admission ? OAUTH_MCP_MAX_PENDING : undefined);
         const auth = await this.resolveOAuthBrowserAuth(req, res);
 
         if (!auth) {
@@ -683,9 +709,9 @@ export class XWebServer {
       } catch (error) {
         this.sendOAuthAuthorizeError(res, error);
       }
-    });
+    }));
 
-    this._app.post("/oauth/login", async (req, res) => {
+    this._app.post("/oauth/login", this.wrapOAuthMCP(async (req, res) => {
       try {
         const body = this.readOAuthInput(req.body);
         const pending = readXAuthOAuthPendingRequest(this.readRequiredFormString(body.request_id, "request_id"));
@@ -714,9 +740,9 @@ export class XWebServer {
       } catch (error) {
         this.sendOAuthAuthorizeError(res, error);
       }
-    });
+    }));
 
-    this._app.post("/oauth/authorize/consent", async (req, res) => {
+    this._app.post("/oauth/authorize/consent", this.wrapOAuthMCP(async (req, res) => {
       try {
         const body = this.readOAuthInput(req.body);
         const pending = readXAuthOAuthPendingRequest(this.readRequiredFormString(body.request_id, "request_id"));
@@ -766,9 +792,9 @@ export class XWebServer {
       } catch (error) {
         this.sendOAuthAuthorizeError(res, error);
       }
-    });
+    }));
 
-    this._app.post(XAUTH_OAUTH_TOKEN_ENDPOINT, async (req, res) => {
+    this._app.post(XAUTH_OAUTH_TOKEN_ENDPOINT, this.wrapOAuthMCP(async (req, res) => {
       try {
         const body = this.readOAuthInput(req.body);
         const token_result = await _x.execute({
@@ -798,9 +824,9 @@ export class XWebServer {
       } catch (error) {
         this.sendOAuthJsonError(res, error);
       }
-    });
+    }));
 
-    this._app.post(XAUTH_OAUTH_REVOCATION_ENDPOINT, async (req, res) => {
+    this._app.post(XAUTH_OAUTH_REVOCATION_ENDPOINT, this.wrapOAuthMCP(async (req, res) => {
       try {
         const body = this.readOAuthInput(req.body);
         await _x.execute({
@@ -826,7 +852,7 @@ export class XWebServer {
       } catch (error) {
         this.sendOAuthJsonError(res, error);
       }
-    });
+    }));
   }
 
   private toMCPUrlContext(req: express.Request) {
