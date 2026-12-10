@@ -399,22 +399,34 @@ export class XNode {
         this._started = false;
         if (this._bootstrap_started) markXpellMCPRuntimeFailed("xnode_stopping");
         // Fence commands and future frames synchronously, before awaiting sockets.
-        if (this._owns_core) { _x.stop(this._core_owner); this._owns_core = false; }
+        const core_failure = this.fenceOwnedCore();
         // Stop accepting HTTP/WS work even if an application load hook is still settling.
         const closing = this._bootstrap_started ? this._web_server.stop?.() : undefined;
         this._shutdown = (async () => {
             await Promise.allSettled([this._startup, closing]);
-            await this.cleanupOwnedResources();
+            try { await this.cleanupOwnedResources(); }
+            catch (error) {
+                if (core_failure) throw new AggregateError([core_failure.error, error], "XNode shutdown failed");
+                throw error;
+            }
             if (this._bootstrap_started) markXpellMCPRuntimeFailed("xnode_stopped");
+            if (core_failure) throw core_failure.error;
         })();
         return this._shutdown;
+    }
+
+    private fenceOwnedCore(): { error: unknown } | undefined {
+        if (!this._owns_core) return;
+        this._owns_core = false;
+        try { _x.stop(this._core_owner); }
+        catch (error) { return { error }; }
     }
 
     private cleanupOwnedResources(): Promise<void> {
         if (this._cleanup) return this._cleanup;
         this._terminal = true;
         this._started = false;
-        if (this._owns_core) { _x.stop(this._core_owner); this._owns_core = false; }
+        const core_failure = this.fenceOwnedCore();
         this._cleanup = (async () => {
             // These are the handles created by this bootstrap. Global provider
             // registries and application-owned stores/adapters are not ours to close.
@@ -428,7 +440,9 @@ export class XNode {
                 _xem.removeOwner(this); this._settings_events_bound = false;
             }
             const failures = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
-            if (failures.length) throw new AggregateError(failures.map(r => r.reason), "XNode shutdown failed");
+            const errors = failures.map(r => r.reason);
+            if (core_failure) errors.unshift(core_failure.error);
+            if (errors.length) throw new AggregateError(errors, "XNode shutdown failed");
         })();
         return this._cleanup;
     }

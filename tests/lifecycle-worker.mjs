@@ -84,7 +84,7 @@ async function initialize(input) {
   }
   if (input.mode === 'xnet') {
     store = new SQLiteXNetStore({ _db_path: input.db, _claim_key: key, _clock: () => now, _limits: input.limits }); store.open();
-    host = createXNetWormholesHost({ _store: store, _clock: () => now, _hint_interval_ms: 1,
+    host = createXNetWormholesHost({ _store: store, _manual_advance: true, _clock: () => now, _hint_interval_ms: 1,
       _verify_credential: token => {
         const index = input.tokens.indexOf(token);
         return index < 0 ? undefined : { _principal: input.receivers[index], _expires_at: 2_000_000 };
