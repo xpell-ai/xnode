@@ -1,7 +1,7 @@
 
 import path from "path";
 import fs from "fs";
-import { _x, _xlog, type XModule } from "@xpell/core";
+import { _x, _xlog, type XFrameScheduler, type XModule } from "@xpell/core";
 import { _xs } from "@xpell/node-core";
 import { _xu } from "@xpell/node-core";
 import { XWebServer } from "./XWebServer.js";
@@ -42,6 +42,8 @@ export type XNodeOptions = {
     _port?: number;
     /** Listener address; public URL/domain stays in _web_settings.domain. */
     _host?: string;
+    /** Override the server frame scheduler. Defaults to a paced 1 FPS scheduler. */
+    _schedule_frame?: XFrameScheduler;
     _xdb?: XDBOptions;
     /** Server-owned EntityManager SQLite policy, separate from XDB storage. */
     _entity_sqlite?: { _require_full_durability?: boolean };
@@ -284,7 +286,7 @@ export class XNode {
             this._owns_settings = true;
             this.ensureSetup(work_folder);
 
-            const acquired = _x.start(this._core_owner);
+            const acquired = _x.start(this._core_owner, options._schedule_frame ?? _xu.createDefaultScheduler(1));
             if (acquired === false) throw new XNodeStartupError("E_XNODE_CORE_IN_USE", "Core is already running.");
             this._owns_core = acquired === true;
             if (this._owns_core) XNode._runtime_owner = this;

@@ -39,6 +39,18 @@ AI-native server runtime designed to work with:
 
 A structured server execution layer built on top of Node.js.
 
+XNode runs its Core frame hooks at 1 FPS by default. Servers that need a
+different cadence can pass an existing Core scheduler when starting XNode.
+
+```ts
+import { _xu } from "@xpell/core";
+
+await node.start({ _schedule_frame: _xu.createDefaultScheduler(10) });
+```
+
+The override applies to the Core run owned by XNode. Use
+`_xu.createDefaultScheduler()` to restore the previous unpaced Node cadence.
+
 ### XCommand Execution Model
 
 The server processes structured commands that describe:

@@ -24,6 +24,21 @@ async function initialize(input) {
   const options = { _work_folder: work, _system_xapps_path: systems, _port: 0, _host: '127.0.0.1',
     _web_settings: { 'enable-wormhole': input.mode === 'wormholes', 'enable-ssl': false, domain: 'public.example.invalid' },
     _xdb: { _type: 'sqlite', _root: path.join(work, 'xdb'), _cache: false } };
+  if (input.mode === 'scheduler-override') {
+    let pending;
+    let cancelled = 0;
+    const schedule = callback => { pending = callback; };
+    schedule._cancel = () => { cancelled++; };
+
+    await node.start({ ...options, _schedule_frame: schedule });
+    const firstFrame = _x._frame_number;
+    pending();
+    const advanced = _x._frame_number === firstFrame + 1;
+    await node.stop();
+    const stoppedFrame = _x._frame_number;
+    pending();
+    return { advanced, cancelled, frameStable: _x._frame_number === stoppedFrame };
+  }
   if (input.mode === 'ownership') {
     const owner = {}; _x.start(owner); let rejected;
     try { await node.start(options); } catch (e) { rejected = code(e); }
