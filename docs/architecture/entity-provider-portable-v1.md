@@ -1,5 +1,7 @@
 # EntityProvider Portable V1 Contract
 
+The additive [P2 bounded PostgreSQL/neutral contract](./postgresql-entity-local-unit-p2.md) extends the original SQLite-only local-unit description below. Legacy SQLite receipts/defaults remain unchanged. PostgreSQL requires explicit native negotiation; production ownership issuance/readiness remains a P3 dependency.
+
 EntityManager remains the public application boundary. It resolves logical identity, app/environment scope, provider selection, lifecycle, and `XResponseOK` / `XResponseError` envelopes. Entity providers return raw provider values behind that boundary.
 
 The default provider is `xdb`, and the default storage scope is `app`. An entity artifact with no `_storage` block therefore keeps the current XDB-backed app-scoped behavior. Provider changes never copy, merge, fall back, or dual-write records.
@@ -21,16 +23,37 @@ The reusable conformance suite covers:
 
 Providers may retain extensions beyond this subset. XDB remains fully materialized and uses its existing query engine. Memory remains process-local. SQLite remains row-backed and queries only `_id`, timestamps where supported, and indexed scalar fields. Mongo translates the portable subset to Mongo operations but still requires deployment-backed integration verification.
 
+PostgreSQL is an explicit native opt-in row provider. See [PostgreSQL P1](./postgresql-entity-provider-v1.md) and its [real-database qualification lane](../postgresql-provider-qualification.md). It preserves the portable envelopes/default provider, verifies an explicitly initialized store, and advertises operation-atomic writes but no application-controlled transactions, app-local atomic units or raw runtime handle. SQLite behavior and existing SQLite-only bindings below remain unchanged.
+
 ## Capability terminology
 
 - `transactions` means an application-controlled transaction boundary. No current EntityProvider exposes that API.
 - `operation-atomic-writes` means a single provider method is internally atomic. SQLite advertises this because each write method uses an internal SQLite transaction.
+- PostgreSQL P1 implements the same operation-atomic capability with one bounded SERIALIZABLE transaction, native constraints and no automatic retry. This does not make the existing SQLite local-unit extension provider-independent.
 - `app-local-atomic-unit` is an optional SQLite extension, separate from portable CRUD and `transactions`. It requires a trusted EntityManager binding as described below.
 - `server-side-pagination` means skip/limit are applied inside the server-side provider rather than by EntityManager.
 - `exact-count` means count is independent of normal find limits.
 - `unique-scalar-indexes` covers per-field scalar uniqueness only. It does not promise compound, array, or object indexes.
 
 SQLite continues to reject indexed Array and Object fields. The portable contract does not add joins, full-text search, compound indexes, array indexes, or a transaction API.
+
+## SQLite ordinary CRUD input validation
+
+Number fields retain their existing `Number(value)` coercion, optional null/default behavior and schema bounds, but the normalized result must be finite. Infinity, -Infinity and coercion/overflow to either are rejected before SQL binding; the existing NaN rejection remains. Generic Number fields still accept finite fractional values, not only integers.
+
+Object/Array fields reject non-finite numeric leaves on the JSON serialization path, including nested NaN, instead of silently converting them to null. Explicit JSON null, finite numbers, numeric-looking strings and arbitrary nested keys remain valid. This adds no nested schema restriction or change to other JSON conversions.
+
+Create rejects own enumerable top-level keys absent from the normalized runtime schema. Update uses own-property schema membership too, including for names inherited from Object.prototype. The normalized schema includes the existing `_id`, `_created_at` and `_updated_at` system fields; their ID/timestamp and immutability behavior is unchanged, as is Hash handling. New validation failures use sanitized `E_ENTITY_SQLITE_INPUT_NUMBER` or `E_ENTITY_SQLITE_INPUT_FIELD` errors without echoing input values or unknown field names. Rejection precedes persisted record/index mutations and successful EntityManager mutation notifications.
+
+This is an intentional input compatibility change: callers that previously relied on ignored create keys or lossy non-finite serialization must supply schema-declared top-level fields and finite numeric data. There is no silent-drop compatibility mode, data rewrite, migration or automatic cleanup. Other providers and the stricter bound local-unit/historical-import contracts are unchanged. Valid existing numeric coercion, defaults, omission/null and legacy IDs are preserved; in particular, ordinary update still rejects null/undefined field values.
+
+## SQLite deterministic ordering
+
+SQLite retains the requested primary sort and its existing comparison, collation and null placement. Ties use the unique `_id` as a secondary key in the same direction: primary ASC / `_id` ASC, or primary DESC / `_id` DESC. Sorting directly by `_id` emits only that key. The existing SQLite BINARY comparison remains in force; there is no locale, case-folding or null-order override.
+
+Without an explicit sort, ordering is `_created_at` ASC then `_id` ASC; `_reverse_order` selects DESC for both. An explicit sort continues to take precedence over `_reverse_order`. Existing sort-field validation and direction parsing are unchanged.
+
+This intentionally changes tie ordering: callers must not rely on incidental insertion/rowid order among equal primary values. Repeated reads and concatenated LIMIT/OFFSET pages have a total, reproducible order for an unchanged dataset. This does not provide stable pages across concurrent insert/update/delete operations, snapshot isolation or cursor pagination. No records, timestamps, schema identities, indexes or transaction contracts change. An additional sort may be required by SQLite's planner; no new index or performance guarantee is introduced. Other providers' tie ordering is not changed or certified by this SQLite contract.
 
 ## Opt-in app-local atomic units (XNet Phase 1D-B1)
 

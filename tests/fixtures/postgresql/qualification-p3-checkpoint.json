@@ -1,0 +1,75 @@
+{
+  "status": "WIP checkpoint — D3 source-fencing owner decision required; not P3 acceptance",
+  "task": "AimeVerse/aime-operations#75",
+  "owner_approval": "https://github.com/AimeVerse/aime-operations/issues/75#issuecomment-7252201465",
+  "qualified_code_commit": "7f8219b4a50ae60710d63cc064cd11ba1f4fe508",
+  "accepted_base": "5fd5d72621932aaa6ddcb2a433bd4f053c9cf369",
+  "environment": {
+    "node": "22.23.1",
+    "postgresql": "17.12",
+    "pg": "8.23.1",
+    "types_pg": "8.23.1",
+    "typescript": "5.9.3",
+    "platform": "darwin-x64",
+    "postgres_binary_sha256": "4a0a8859d2548fe3887deaae3cc5cd9b140c207d52d1507fef100c84e95a2981",
+    "data": "new disposable synthetic cluster only"
+  },
+  "build": {
+    "typescript_compilation": "PASS",
+    "command": "node node_modules/typescript/bin/tsc -p ."
+  },
+  "lanes": [
+    {
+      "name": "source owner / P1-P2 review / Hash / SQLite checkpoint",
+      "files": [
+        "tests/postgresql-owner.test.mjs",
+        "tests/postgresql-review.test.mjs",
+        "tests/postgresql-local-unit-review.test.mjs",
+        "tests/local-unit-durability-contract.test.mjs",
+        "tests/hash-local-unit.test.mjs",
+        "tests/sqlite-durability.test.mjs"
+      ],
+      "pass": 178,
+      "fail": 0,
+      "skip": 0,
+      "cancelled": 0,
+      "todo": 0,
+      "log_sha256": "b5bf7c8d43291e2578b4bf0ccda7510bc43d17ac2762c3172110579e490c8c40",
+      "log_name": "owner-review-regressions-checkpoint.tap"
+    }
+  ],
+  "earlier_iterations": [
+    {
+      "scope": "initial ESM load",
+      "pass": 0,
+      "fail": 1,
+      "correction": "Removed static ownership/runtime schema import cycle."
+    },
+    {
+      "scope": "initial native owner lane",
+      "pass": 5,
+      "fail": 1,
+      "correction": "Closed the test-owned role client before fixture database teardown."
+    },
+    {
+      "scope": "expanded checkpoint",
+      "pass": 176,
+      "fail": 1,
+      "correction": "Separated two same-name stores into independent tests rather than bypassing registry identity protection."
+    },
+    {
+      "scope": "targeted epoch after fixture correction",
+      "pass": 4,
+      "fail": 0,
+      "skip": 0
+    }
+  ],
+  "limitations": [
+    "Counts are one final selected-source lane, not summed iterations.",
+    "The existing exceptional-Unicode parity assertion is outside this selected lane; no waiver or new PASS is claimed.",
+    "Full PG provider/conformance, installed-package qualification, Node24, native backup/restore, full Router PG startup/business/lifecycle and complete Router SQLite regression are NOT RUN at this checkpoint.",
+    "No source-retirement ACL/metadata protocol implemented or executed. No restored Router admission path completed.",
+    "No production data/live service/provider requests, publication, deployment, merge, closure or Issue76 work."
+  ],
+  "next_action": "Owner selects the durable source-fencing protocol described in docs/architecture/postgresql-source-fence-decision-p3.md."
+}

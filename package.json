@@ -23,7 +23,10 @@
     "test": "npm run build && node ./dist/test.js",
     "docs": "typedoc --options ./typedoc.json --tsconfig ./",
     "copy-assets": "cp -R ./public/assets ./dist/assets",
-    "publish-alpha-next": "pnpm version prerelease --preid=alpha  && pnpm publish --tag alpha"
+    "publish-alpha-next": "pnpm version prerelease --preid=alpha  && pnpm publish --tag alpha",
+    "test:entity-providers": "node --test tests/entity-provider-conformance.test.mjs",
+    "test:packed-consumer-types": "node tests/packed-consumer-types.mjs",
+    "test:postgresql": "node --import ./tests/postgresql-network-guard.mjs --test --test-concurrency=1 tests/postgresql-*.test.mjs"
   },
   "xpell": {
     "_tests": [
@@ -120,6 +123,7 @@
     "node": ">=22.0.0"
   },
   "dependencies": {
+    "@types/pg": "8.23.1",
     "@xpell/file-service": "workspace:*",
     "@xpell/mcp": "workspace:*",
     "@xpell/core": "workspace:*",
@@ -133,6 +137,7 @@
     "fflate": "^0.8.3",
     "mongoose": "^9.7.0",
     "node-fetch": "3.3.2",
-    "ws": "^8.21.0"
+    "ws": "^8.21.0",
+    "pg": "8.23.1"
   }
 }
