@@ -651,6 +651,10 @@ export class SQLiteEntityProvider implements EntityProvider {
                 throw new Error(`field ${fieldName} is not a number`);
             }
 
+            if (!Number.isFinite(numeric_value)) {
+                throw this.providerError("E_ENTITY_SQLITE_INPUT_NUMBER", "Numeric values must be finite");
+            }
+
             const field =
                 this._schema[fieldName];
 
@@ -691,7 +695,7 @@ export class SQLiteEntityProvider implements EntityProvider {
                 throw new Error(`field ${fieldName} is not an array`);
             }
 
-            return JSON.parse(JSON.stringify(value));
+            return this.cloneJsonField(value);
         }
 
         if (type === "object") {
@@ -703,15 +707,31 @@ export class SQLiteEntityProvider implements EntityProvider {
                 throw new Error(`field ${fieldName} is not an object`);
             }
 
-            return JSON.parse(JSON.stringify(value));
+            return this.cloneJsonField(value);
         }
 
         return value;
     }
 
+    private cloneJsonField(value: any) {
+        return JSON.parse(JSON.stringify(value, (_key, item) => {
+            // Reject numeric leaves before JSON would silently encode them as null.
+            if ((typeof item === "number" || item instanceof Number) && !Number.isFinite(Number(item))) {
+                throw this.providerError("E_ENTITY_SQLITE_INPUT_NUMBER", "Numeric values must be finite");
+            }
+            return item;
+        }));
+    }
+
     private async prepareFields(input: Record<string, any>): Promise<Record<string, any>> {
         const out: Record<string, any> = {};
         const errors: string[] = [];
+
+        for (const key of Object.keys(input)) {
+            if (!Object.prototype.hasOwnProperty.call(this._schema, key)) {
+                throw this.providerError("E_ENTITY_SQLITE_INPUT_FIELD", "Input contains a field not declared in the schema");
+            }
+        }
 
         for (const key of Object.keys(this._schema)) {
             const field =
@@ -752,6 +772,7 @@ export class SQLiteEntityProvider implements EntityProvider {
                         );
                 }
             } catch (err: any) {
+                if (err instanceof XError && err._code === "E_ENTITY_SQLITE_INPUT_NUMBER") throw err;
                 errors.push(err?.message ?? String(err));
             }
         }
@@ -782,7 +803,7 @@ export class SQLiteEntityProvider implements EntityProvider {
         }
 
         if (type === "array" || type === "object") {
-            return JSON.parse(JSON.stringify(value));
+            return this.cloneJsonField(value);
         }
 
         return value;
@@ -1363,8 +1384,8 @@ export class SQLiteEntityProvider implements EntityProvider {
         const field =
             this._schema[fieldName];
 
-        if (!field) {
-            throw new Error(`Field ${fieldName} not in schema`);
+        if (!Object.prototype.hasOwnProperty.call(this._schema, fieldName)) {
+            throw this.providerError("E_ENTITY_SQLITE_INPUT_FIELD", "Input contains a field not declared in the schema");
         }
 
         if (field._immutable) {
