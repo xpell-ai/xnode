@@ -24,6 +24,21 @@ async function initialize(input) {
   const options = { _work_folder: work, _system_xapps_path: systems, _port: 0, _host: '127.0.0.1',
     _web_settings: { 'enable-wormhole': input.mode === 'wormholes', 'enable-ssl': false, domain: 'public.example.invalid' },
     _xdb: { _type: 'sqlite', _root: path.join(work, 'xdb'), _cache: false } };
+  if (input.mode === 'scheduler-override') {
+    let pending;
+    let cancelled = 0;
+    const schedule = callback => { pending = callback; };
+    schedule._cancel = () => { cancelled++; };
+
+    await node.start({ ...options, _schedule_frame: schedule });
+    const firstFrame = _x._frame_number;
+    pending();
+    const advanced = _x._frame_number === firstFrame + 1;
+    await node.stop();
+    const stoppedFrame = _x._frame_number;
+    pending();
+    return { advanced, cancelled, frameStable: _x._frame_number === stoppedFrame };
+  }
   if (input.mode === 'ownership') {
     const owner = {}; _x.start(owner); let rejected;
     try { await node.start(options); } catch (e) { rejected = code(e); }
@@ -69,7 +84,7 @@ async function initialize(input) {
   }
   if (input.mode === 'xnet') {
     store = new SQLiteXNetStore({ _db_path: input.db, _claim_key: key, _clock: () => now, _limits: input.limits }); store.open();
-    host = createXNetWormholesHost({ _store: store, _clock: () => now, _hint_interval_ms: 1,
+    host = createXNetWormholesHost({ _store: store, _manual_advance: true, _clock: () => now, _hint_interval_ms: 1,
       _verify_credential: token => {
         const index = input.tokens.indexOf(token);
         return index < 0 ? undefined : { _principal: input.receivers[index], _expires_at: 2_000_000 };

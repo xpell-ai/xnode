@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fixture } from '../../xnet/tests/fixtures.mjs';
 
 async function actor(cleanups, script, input, finish = 'finish') {
@@ -59,12 +60,15 @@ async function environment(t, mode) {
       clients[i] = client; return client;
     },
     async drive(message, tenant = 0) {
-      for (let n = 0; n < 30; n++) {
+      // The in-process host advances on real XNode frames, even with a synthetic XNet clock.
+      const deadline = performance.now() + 3000;
+      while (performance.now() < deadline) {
         if ((await server.call('status', { message, tenant }))._state === 'processed') return;
         now += 10; await server.call('advance', { now });
         for (const c of clients) if (c) await c.call('advance', { now });
+        await delay(25);
       }
-      assert.fail('message did not receive a durable ACK within bounded frames');
+      assert.fail('message did not receive a durable ACK within three seconds');
     },
     clearClients() { clients.length = 0; },
   };
@@ -82,6 +86,11 @@ for (const mode of ['ownership', 'bind-failure', 'partial-failure', 'stop-during
     if (mode === 'stop-during-load') assert.deepEqual(r, { coreRunningDuringStop: false, listeningDuringStop: false, rejected: 'E_XNODE_STOPPING' });
   });
 }
+
+test('XNode uses and cancels a supplied frame scheduler', { timeout: 20_000 }, async t => {
+  const e = await environment(t, 'scheduler-override');
+  assert.deepEqual(e.server.ready, { advanced: true, cancelled: 1, frameStable: true });
+});
 
 test('full XNode closes owned Wormholes sockets/listeners, fences work and stops frames idempotently', { timeout: 20_000 }, async t => {
   const e = await environment(t, 'wormholes');
