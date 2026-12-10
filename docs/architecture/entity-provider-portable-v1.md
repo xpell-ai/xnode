@@ -32,6 +32,14 @@ Providers may retain extensions beyond this subset. XDB remains fully materializ
 
 SQLite continues to reject indexed Array and Object fields. The portable contract does not add joins, full-text search, compound indexes, array indexes, or a transaction API.
 
+## SQLite deterministic ordering
+
+SQLite retains the requested primary sort and its existing comparison, collation and null placement. Ties use the unique `_id` as a secondary key in the same direction: primary ASC / `_id` ASC, or primary DESC / `_id` DESC. Sorting directly by `_id` emits only that key. The existing SQLite BINARY comparison remains in force; there is no locale, case-folding or null-order override.
+
+Without an explicit sort, ordering is `_created_at` ASC then `_id` ASC; `_reverse_order` selects DESC for both. An explicit sort continues to take precedence over `_reverse_order`. Existing sort-field validation and direction parsing are unchanged.
+
+This intentionally changes tie ordering: callers must not rely on incidental insertion/rowid order among equal primary values. Repeated reads and concatenated LIMIT/OFFSET pages have a total, reproducible order for an unchanged dataset. This does not provide stable pages across concurrent insert/update/delete operations, snapshot isolation or cursor pagination. No records, timestamps, schema identities, indexes or transaction contracts change. An additional sort may be required by SQLite's planner; no new index or performance guarantee is introduced. Other providers' tie ordering is not changed or certified by this SQLite contract.
+
 ## Opt-in app-local atomic units (XNet Phase 1D-B1)
 
 The public Node entrypoint exports `bindEntityLocalUnit`, `EntityLocalUnit`, `EntityLocalUnitBinding` and `BoundEntityLocalUnit`. Trusted server bootstrap calls the factory **after entity registration** with one fixed native `(_env, _app_id)`, an allowlist of entity IDs and explicit per-entity write permission. All providers must be SQLite/app-scoped in one physical database. The factory pins registration/schema identity and checks a real WAL/FULL/foreign-key writer before returning a bound `commit(unit)` function. No remote operation provisions bindings. This is not an arbitrary transaction callback, SQL interface or cross-application transaction facility.

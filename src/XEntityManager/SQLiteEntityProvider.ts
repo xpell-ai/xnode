@@ -1281,10 +1281,14 @@ export class SQLiteEntityProvider implements EntityProvider {
                     ? "DESC"
                     : "ASC";
 
-            return ` ORDER BY ${this.quoteIdentifier(this.resolveSortColumn(fieldName))} ${order}`;
+            const secondary = fieldName === "_id"
+                ? ""
+                : `, ${this.quoteIdentifier("_id")} ${order}`;
+            return ` ORDER BY ${this.quoteIdentifier(this.resolveSortColumn(fieldName))} ${order}${secondary}`;
         }
 
-        return ` ORDER BY ${this.quoteIdentifier("_created_at")} ${options._reverse_order ? "DESC" : "ASC"}`;
+        const order = options._reverse_order ? "DESC" : "ASC";
+        return ` ORDER BY ${this.quoteIdentifier("_created_at")} ${order}, ${this.quoteIdentifier("_id")} ${order}`;
     }
 
     async find(query: any = {}, options: EntityProviderFindOptions = {}) {
