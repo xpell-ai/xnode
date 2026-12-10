@@ -32,6 +32,16 @@ Providers may retain extensions beyond this subset. XDB remains fully materializ
 
 SQLite continues to reject indexed Array and Object fields. The portable contract does not add joins, full-text search, compound indexes, array indexes, or a transaction API.
 
+## SQLite ordinary CRUD input validation
+
+Number fields retain their existing `Number(value)` coercion, optional null/default behavior and schema bounds, but the normalized result must be finite. Infinity, -Infinity and coercion/overflow to either are rejected before SQL binding; the existing NaN rejection remains. Generic Number fields still accept finite fractional values, not only integers.
+
+Object/Array fields reject non-finite numeric leaves on the JSON serialization path, including nested NaN, instead of silently converting them to null. Explicit JSON null, finite numbers, numeric-looking strings and arbitrary nested keys remain valid. This adds no nested schema restriction or change to other JSON conversions.
+
+Create rejects own enumerable top-level keys absent from the normalized runtime schema. Update uses own-property schema membership too, including for names inherited from Object.prototype. The normalized schema includes the existing `_id`, `_created_at` and `_updated_at` system fields; their ID/timestamp and immutability behavior is unchanged, as is Hash handling. New validation failures use sanitized `E_ENTITY_SQLITE_INPUT_NUMBER` or `E_ENTITY_SQLITE_INPUT_FIELD` errors without echoing input values or unknown field names. Rejection precedes persisted record/index mutations and successful EntityManager mutation notifications.
+
+This is an intentional input compatibility change: callers that previously relied on ignored create keys or lossy non-finite serialization must supply schema-declared top-level fields and finite numeric data. There is no silent-drop compatibility mode, data rewrite, migration or automatic cleanup. Other providers and the stricter bound local-unit/historical-import contracts are unchanged. Valid existing numeric coercion, defaults, omission/null and legacy IDs are preserved; in particular, ordinary update still rejects null/undefined field values.
+
 ## Opt-in app-local atomic units (XNet Phase 1D-B1)
 
 The public Node entrypoint exports `bindEntityLocalUnit`, `EntityLocalUnit`, `EntityLocalUnitBinding` and `BoundEntityLocalUnit`. Trusted server bootstrap calls the factory **after entity registration** with one fixed native `(_env, _app_id)`, an allowlist of entity IDs and explicit per-entity write permission. All providers must be SQLite/app-scoped in one physical database. The factory pins registration/schema identity and checks a real WAL/FULL/foreign-key writer before returning a bound `commit(unit)` function. No remote operation provisions bindings. This is not an arbitrary transaction callback, SQL interface or cross-application transaction facility.
