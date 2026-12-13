@@ -37,6 +37,20 @@ PostgreSQL is an explicit native opt-in row provider. See [PostgreSQL P1](./post
 
 SQLite continues to reject indexed Array and Object fields. The portable contract does not add joins, full-text search, compound indexes, array indexes, or a transaction API.
 
+## Mongo ordinary CRUD corrections
+
+Mongo uses the existing EntityProvider and EntityManager boundaries. Ordinary writes reject malformed/empty mutation filters, raw update operators, undeclared top-level fields, immutable-field updates and non-finite Number/JSON values before effects. Portable scalar filters accept one equality/range/`_in` operator per declared field; operator-shaped operands and raw/dotted paths reject. Arbitrary nested JSON keys are not treated as top-level schema fields. Existing Mongoose finite-value casting/defaults and ordinary Hash handling remain in place; update validators are explicitly enabled. Errors for invalid input do not echo supplied values.
+
+Generated declarations omit Mongo's built-in `_id` index. Registration explicitly provisions declared indexes only for a newly created collection and waits for their readiness. Existing collections are verified, never repaired/reindexed; missing, extra or incompatible index metadata requires an explicit migration. Index changes on a registered provider reject before replacing its definition. Optional unique fields retain Mongo's existing missing/null semantics; no sparse/partial indexes are introduced.
+
+Field types use the same trimmed, case-insensitive interpretation for schema translation, input checks, Hash handling, filtering and sorting. Canonical timestamp overrides must declare Date fields: `_created_at` cannot opt out of immutability and `_updated_at` cannot opt into it. Invalid definitions reject before connection/index provisioning and before replacing a registered schema.
+
+The provider owns native Date `_created_at`/`_updated_at` fields, preserves supplied creation timestamps and advances `_updated_at` on updates. Existing camelCase-timestamp documents or invalid/missing canonical timestamps reject initialization without conversion. Such data requires a separately reviewed migration; none is supplied here. `XDBObject` callers that omit `_timestamps` and `_auto_index` retain legacy camelCase timestamps and automatic index defaults. Managed `_auto_index: false` also disables implicit collection creation and the legacy environment-triggered index sync; `_run_validators` is a per-write opt-in that leaves legacy validation defaults unchanged.
+
+Default ordering is `_created_at` ASC, `_id` ASC; reverse selects DESC for both. Explicit sorts take precedence and use `_id` as a same-direction tie-breaker, with no duplicate term for direct-ID sorting. Mongo's existing scalar comparison and null placement remain unchanged. Zero limit returns an empty page with the exact count. Stable OFFSET pages apply to an unchanged dataset; page/count snapshot consistency and concurrent pagination are not promised.
+
+These corrections add no transaction/atomic-unit capability, migration, backup or Router integration. Multi-record native writes may still have partial effects on a later constraint failure. Native regression tests are opt-in (`XNODE_MONGO_NATIVE_TEST=yes`) and use only the explicitly authorized standalone diagnostic endpoint/database; ordinary provider conformance remains independent of that endpoint.
+
 ## SQLite ordinary CRUD input validation
 
 Number fields retain their existing `Number(value)` coercion, optional null/default behavior and schema bounds, but the normalized result must be finite. Infinity, -Infinity and coercion/overflow to either are rejected before SQL binding; the existing NaN rejection remains. Generic Number fields still accept finite fractional values, not only integers.

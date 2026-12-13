@@ -27,6 +27,8 @@ export type XDBObjectRawFindOptions = {
 export type XDBObjectRawWriteOptions = {
   _hash?: boolean;
   _no_ignore?: boolean;
+  /** Opt-in update validation; legacy callers retain Mongoose defaults. */
+  _run_validators?: boolean;
 };
 
 export type XDBObjectAddRawOptions = XDBObjectRawWriteOptions & {
@@ -42,6 +44,9 @@ export type XDBObjectProviderOptions = {
   _model_name?: string;
   _collection_name?: string;
   _throw_on_model_error?: boolean;
+  /** Managed providers may own timestamps and index provisioning explicitly. */
+  _timestamps?: boolean;
+  _auto_index?: boolean;
 };
 
 // Convert mongo camelCase keys to _xpell_snake_case when exporting.
@@ -95,6 +100,8 @@ export class XDBObject extends XObject {
   protected _model_name?: string;
   protected _collection_name?: string;
   protected _throw_on_model_error = false;
+  protected _timestamps?: boolean;
+  protected _auto_index?: boolean;
 
   constructor(data: XObjectData) {
     super(data);
@@ -114,6 +121,8 @@ export class XDBObject extends XObject {
 
     this._throw_on_model_error =
       providerOptions._throw_on_model_error === true;
+    this._timestamps = providerOptions._timestamps;
+    this._auto_index = providerOptions._auto_index;
 
     if (!this._name) {
       throw new Error("XDBObject: missing _name (collection/model name)");
@@ -222,8 +231,9 @@ export class XDBObject extends XObject {
 
   protected createModel() {
     const mongoSchema = new mongoose.Schema(<any>this._schema, {
-      timestamps: true,
-      autoIndex: true, // set false in prod if you manage indexes manually
+      timestamps: this._timestamps ?? true,
+      autoIndex: this._auto_index ?? true,
+      ...(this._auto_index === false ? { autoCreate: false } : {})
     });
 
     (mongoSchema as any).__xdb_schema_signature =
@@ -262,6 +272,10 @@ export class XDBObject extends XObject {
           connection.models?.[modelName] as mongoose.Model<any> | undefined;
 
         if (existing) {
+          if ((this._timestamps !== undefined && existing.schema.options.timestamps !== this._timestamps) ||
+              (this._auto_index !== undefined && existing.schema.options.autoIndex !== this._auto_index)) {
+            throw new Error(`XDBObject model '${modelName}' already exists with incompatible managed options`);
+          }
           this.assertConnectionScopedModelCompatible(
             modelName,
             existing,
@@ -292,7 +306,7 @@ export class XDBObject extends XObject {
       }
 
       // Optional: sync indexes ONLY when explicitly enabled (dev)
-      if (process.env.XDB_SYNC_INDEXES === "true") {
+      if (this._auto_index !== false && process.env.XDB_SYNC_INDEXES === "true") {
         void this._model.syncIndexes().catch((e: any) => {
           _xlog.error(`syncIndexes failed for ${this._name}: ${e?.message ?? e}`);
         });
@@ -557,6 +571,7 @@ export class XDBObject extends XObject {
             {
               new: true,
               upsert: options._upsert ?? false,
+              ...(options._run_validators !== undefined ? { runValidators: options._run_validators } : {})
             }
           )
       );
@@ -583,10 +598,11 @@ export class XDBObject extends XObject {
         options._hash !== false
       );
 
-    const result =
-      await this.execModelQuery<any>(
-        this.getModel().updateMany(fout, uout)
-      );
+    const model = this.getModel();
+    const query = options._run_validators === undefined
+      ? model.updateMany(fout, uout)
+      : model.updateMany(fout, uout, { runValidators: options._run_validators });
+    const result = await this.execModelQuery<any>(query);
 
     return {
       _matched:

@@ -36,9 +36,11 @@ export class MongoEntityProvider implements EntityProvider {
     private _connection_name = "default";
     private _model_name: string;
     private _collection_name: string;
+    private _index_signature?: string;
 
     constructor(opts: MongoEntityProviderOptions) {
         this._definition = opts._definition;
+        this._schema = this.normalizeRuntimeSchema(opts._definition?._schema ?? {});
         this._physical_identity = opts._physical_identity;
         this._physical_entity_name =
             this._physical_identity._physical_entity_name;
@@ -68,9 +70,25 @@ export class MongoEntityProvider implements EntityProvider {
             .replace(/[^A-Za-z0-9_]/g, "_");
     }
 
+    private fieldType(field: any): string {
+        return String(field?._type ?? "").trim().toLowerCase();
+    }
+
     private normalizeRuntimeSchema(schema: Record<string, any>) {
         const normalized =
-            JSON.parse(JSON.stringify(schema ?? {}));
+            this.cloneJsonValue(schema ?? {});
+
+        for (const name of ["_created_at", "_updated_at"]) {
+            if (!Object.hasOwn(normalized, name)) continue;
+            const field = normalized[name];
+            if (!_xu.is_plain_object(field) || this.fieldType(field) !== "date" ||
+                field._immutable !== undefined && typeof field._immutable !== "boolean" ||
+                name === "_created_at" && field._immutable === false ||
+                name === "_updated_at" && field._immutable === true) {
+                throw this.providerError("E_ENTITY_MONGO_SCHEMA_UNSUPPORTED",
+                    "Canonical timestamp fields require Date types and compatible immutability", { _field: name });
+            }
+        }
 
         if (!Object.prototype.hasOwnProperty.call(normalized, "_id")) {
             normalized._id = {
@@ -103,10 +121,7 @@ export class MongoEntityProvider implements EntityProvider {
     }
 
     private mongoTypeForField(fieldName: string, field: any) {
-        const type =
-            String(field?._type ?? "")
-                .trim()
-                .toLowerCase();
+        const type = this.fieldType(field);
 
         if (fieldName === "_id") {
             return String;
@@ -159,6 +174,11 @@ export class MongoEntityProvider implements EntityProvider {
                 type:
                     this.mongoTypeForField(fieldName, field)
             };
+            if (this.fieldType(field) === "number") {
+                // Also validate the final Mongoose-cast value, not only the supplied value.
+                entry.validate = { validator: (value: any) => value == null || Number.isFinite(value),
+                    message: "Numeric values must be finite" };
+            }
 
             if (field?._required === true) {
                 entry.required = true;
@@ -196,13 +216,14 @@ export class MongoEntityProvider implements EntityProvider {
                 entry.match = new RegExp(field._pattern);
             }
 
-            if (String(field?._type ?? "").toLowerCase() === "hash") {
+            if (this.fieldType(field) === "hash") {
                 entry._xhash = true;
             }
 
             mongoSchema[fieldName] = entry;
 
-            if (field?._index) {
+            // MongoDB owns the built-in unique _id index.
+            if (fieldName !== "_id" && field?._index) {
                 const indexDef =
                     typeof field._index === "object"
                         ? field._index
@@ -233,19 +254,15 @@ export class MongoEntityProvider implements EntityProvider {
     }
 
     async syncSchema(definition: any) {
-        this._definition = definition;
-        this._connection_name =
-            this.resolveConnectionName(definition);
-        this._schema =
-            this.normalizeRuntimeSchema(definition?._schema ?? {});
-
-        const connection =
-            await MongoConnections.connect(this._connection_name);
-
-        const translated =
-            this.translateSchema(this._schema);
-
-        this._xdb_object =
+        const schema = this.normalizeRuntimeSchema(definition?._schema ?? {});
+        const translated = this.translateSchema(schema);
+        const signature = this.indexSignature(translated._indexes.map(index => ({ key: index.keys, ...index.options })));
+        const connectionName = this.resolveConnectionName(definition);
+        if (this._xdb_object && (signature !== this._index_signature || connectionName !== this._connection_name)) {
+            throw this.providerError("E_ENTITY_MONGO_SCHEMA_MISMATCH", "Mongo index or connection metadata requires an explicit migration");
+        }
+        const connection = await MongoConnections.connect(connectionName);
+        const object =
             new XDBObject({
                 _name:
                     this._physical_entity_name,
@@ -260,8 +277,104 @@ export class MongoEntityProvider implements EntityProvider {
                 _collection_name:
                     this._collection_name,
                 _throw_on_model_error:
-                    true
+                    true,
+                _timestamps: false,
+                _auto_index: false
             } as any);
+        const model = object._model;
+        await model.init(); // No implicit collection/index creation for this provider.
+        const db = connection.db!;
+        let created = false;
+        if (!await db.listCollections({ name: this._collection_name }, { nameOnly: true }).next()) {
+            try { await db.createCollection(this._collection_name); created = true; }
+            catch (error: any) { if (error?.code !== 48) throw this.normalizeMongoError(error); }
+        }
+        if (created) await model.createIndexes();
+        const collection = db.collection(this._collection_name);
+        const indexes = await collection.listIndexes().toArray();
+        if (this.indexSignature(indexes) !== this.indexSignature([{ key: { _id: 1 } },
+            ...translated._indexes.map(index => ({ key: index.keys, ...index.options }))])) {
+            throw this.providerError("E_ENTITY_MONGO_SCHEMA_MISMATCH", "Mongo native indexes do not match declared indexes");
+        }
+        // Old camelCase documents cannot satisfy canonical timestamp queries. Never repair them implicitly.
+        if (await collection.findOne({ $or: [{ createdAt: { $exists: true } }, { updatedAt: { $exists: true } },
+            { _created_at: { $not: { $type: "date" } } }, { _updated_at: { $not: { $type: "date" } } }] }, { projection: { _id: 1 } })) {
+            throw this.providerError("E_ENTITY_MONGO_SCHEMA_MISMATCH", "Mongo records require an explicit canonical timestamp migration");
+        }
+        this._definition = definition;
+        this._schema = schema;
+        this._connection_name = connectionName;
+        this._index_signature = signature;
+        this._xdb_object = object;
+    }
+
+    private indexSignature(indexes: any[]) {
+        return JSON.stringify(indexes.map(index => ({ key: Object.entries(index.key),
+            unique: Object.keys(index.key).length === 1 && index.key._id === 1 || index.unique === true,
+            sparse: index.sparse === true, partial: index.partialFilterExpression ?? null,
+            collation: index.collation ?? null, ttl: index.expireAfterSeconds ?? null,
+            hidden: index.hidden === true })).map(index => JSON.stringify(index)).sort());
+    }
+
+    private cloneJsonValue(value: any): any {
+        try {
+            return JSON.parse(JSON.stringify(value, (_key, item) => {
+                if ((typeof item === "number" || item instanceof Number) && !Number.isFinite(Number(item))) {
+                    throw this.providerError("E_ENTITY_MONGO_INPUT_NUMBER", "Numeric values must be finite");
+                }
+                return item;
+            }));
+        } catch (error) {
+            if (error instanceof XError) throw error;
+            throw this.providerError("E_ENTITY_MONGO_INPUT_VALUE", "Input must be JSON-compatible");
+        }
+    }
+
+    private prepareInput(data: any, update = false) {
+        if (!_xu.is_plain_object(data) || update && !Object.keys(data).length) {
+            throw this.providerError("E_ENTITY_MONGO_INPUT_VALUE", "Expected a plain record with declared fields");
+        }
+        for (const key of Object.keys(data)) {
+            if (!Object.hasOwn(this._schema, key) || key.startsWith("$") || key.includes(".")) {
+                throw this.providerError("E_ENTITY_MONGO_INPUT_FIELD", "Input contains an undeclared or unsupported field");
+            }
+            if (update && (this._schema[key]?._immutable === true || key === "_id" || key === "_created_at")) {
+                throw this.providerError("E_ENTITY_MONGO_INPUT_IMMUTABLE", "Immutable fields cannot be updated");
+            }
+            if (update && data[key] == null) {
+                throw this.providerError("E_ENTITY_MONGO_INPUT_VALUE", "Update values cannot be null or undefined");
+            }
+        }
+        const out: Record<string, any> = Object.create(null);
+        for (const [key, field] of Object.entries(this._schema)) {
+            const supplied = Object.hasOwn(data, key);
+            if (!supplied && (update || !Object.hasOwn(field, "_default"))) {
+                if (!update && field?._required === true && !["_id", "_created_at", "_updated_at"].includes(key)) {
+                    throw this.providerError("E_ENTITY_MONGO_VALIDATION", "Required input is missing");
+                }
+                continue;
+            }
+            const value = supplied ? data[key] : field._default;
+            const type = this.fieldType(field);
+            if (value == null) {
+                if (field?._required || ["_id", "_created_at", "_updated_at"].includes(key)) {
+                    throw this.providerError("E_ENTITY_MONGO_VALIDATION", "Required input cannot be null");
+                }
+                out[key] = value; continue;
+            }
+            if (type === "number") {
+                let number: number;
+                try { number = Number(value); } catch { number = NaN; }
+                if (!Number.isFinite(number)) throw this.providerError("E_ENTITY_MONGO_INPUT_NUMBER", "Numeric values must be finite");
+            }
+            if (type === "array" || type === "object") {
+                if (type === "array" ? !Array.isArray(value) : !_xu.is_plain_object(value)) {
+                    throw this.providerError("E_ENTITY_MONGO_INPUT_VALUE", "Invalid JSON field type");
+                }
+                out[key] = this.cloneJsonValue(value);
+            } else out[key] = value;
+        }
+        return out;
     }
 
     private normalizeRawRecord(raw: any) {
@@ -311,122 +424,45 @@ export class MongoEntityProvider implements EntityProvider {
         );
     }
 
-    private translateSort(sort: any) {
-        if (!sort || typeof sort !== "object") {
-            return undefined;
+    private translateSort(options: EntityProviderFindOptions) {
+        const sort = options._sort;
+        if (sort !== undefined && !_xu.is_plain_object(sort)) {
+            throw this.providerError("E_ENTITY_MONGO_QUERY_UNSUPPORTED", "Invalid sort specification");
         }
-
-        const fieldName =
-            String(sort._sort_by ?? "")
-                .trim();
-
-        if (!fieldName) {
-            throw new XError(
-                "E_ENTITY_MONGO_QUERY_UNSUPPORTED",
-                "Mongo entity provider sort requires _sort_by"
-            );
+        const field = sort ? String(sort._sort_by ?? "").trim() : "_created_at";
+        if (!Object.hasOwn(this._schema, field) || ["array", "object", "hash"].includes(this.fieldType(this._schema[field]))) {
+            throw this.providerError("E_ENTITY_MONGO_QUERY_UNSUPPORTED", "Sort requires a declared scalar field");
         }
-
-        return {
-            [fieldName]:
-                String(sort._sort_order ?? "asc").toLowerCase() === "desc"
-                    ? -1
-                    : 1
-        };
+        const direction: 1 | -1 = sort ? String(sort._sort_order ?? "asc").toLowerCase() === "desc" ? -1 : 1
+            : options._reverse_order ? -1 : 1;
+        return { [field]: direction, ...(field === "_id" ? {} : { _id: direction }) };
     }
 
-    private translateFilter(filter: any = {}) {
-        if (!filter || typeof filter !== "object" || Array.isArray(filter)) {
-            return {};
+    private translateFilter(filter: any = {}, mutation = false) {
+        if (!_xu.is_plain_object(filter) || mutation && !Object.keys(filter).length) {
+            throw this.providerError("E_ENTITY_MONGO_QUERY_UNSUPPORTED", "Expected an explicit non-empty mutation filter or a plain query");
         }
-
-        const out: Record<string, any> = {};
-
-        for (const [fieldName, value] of Object.entries(filter)) {
-            if (fieldName.startsWith("$")) {
-                throw new XError(
-                    "E_ENTITY_MONGO_QUERY_UNSUPPORTED",
-                    "Raw Mongo query operators are not supported by EntityManager",
-                    {
-                        _meta: {
-                            _field:
-                                fieldName
-                        }
-                    }
-                );
+        const out: Record<string, any> = Object.create(null);
+        const scalar = (value: any) => value === null || typeof value === "string" || typeof value === "boolean" ||
+            typeof value === "number" && Number.isFinite(value) || value instanceof Date && Number.isFinite(value.getTime());
+        const operators: Record<string, string> = { _eq: "$eq", _equals: "$eq", "=": "$eq", _gt: "$gt", ">": "$gt",
+            _gte: "$gte", ">=": "$gte", _lt: "$lt", "<": "$lt", _lte: "$lte", "<=": "$lte", _in: "$in" };
+        for (const [field, value] of Object.entries(filter)) {
+            if (!Object.hasOwn(this._schema, field) || field.startsWith("$") || field.includes(".") ||
+                ["array", "object"].includes(this.fieldType(this._schema[field]))) {
+                throw this.providerError("E_ENTITY_MONGO_QUERY_UNSUPPORTED", "Query requires declared scalar fields");
             }
-
-            if (
-                value &&
-                typeof value === "object" &&
-                !Array.isArray(value)
-            ) {
-                const translated: Record<string, any> = {};
-
-                for (const [operator, operand] of Object.entries(value)) {
-                    if (operator === "_eq" || operator === "_equals" || operator === "=") {
-                        out[fieldName] = operand;
-                        continue;
-                    }
-
-                    const mongoOperator =
-                        operator === "_gt" || operator === ">"
-                            ? "$gt"
-                            : operator === "_gte" || operator === ">="
-                                ? "$gte"
-                                : operator === "_lt" || operator === "<"
-                                    ? "$lt"
-                                    : operator === "_lte" || operator === "<="
-                                        ? "$lte"
-                                        : operator === "_in"
-                                            ? "$in"
-                                            : "";
-
-                    if (
-                        operator === "_in" &&
-                        !Array.isArray(operand)
-                    ) {
-                        throw new XError(
-                            "E_ENTITY_MONGO_QUERY_UNSUPPORTED",
-                            "_in requires an array",
-                            {
-                                _meta: {
-                                    _field:
-                                        fieldName,
-                                    _operator:
-                                        operator
-                                }
-                            }
-                        );
-                    }
-
-                    if (!mongoOperator) {
-                        throw new XError(
-                            "E_ENTITY_MONGO_QUERY_UNSUPPORTED",
-                            `Mongo entity provider does not support query operator '${operator}'`,
-                            {
-                                _meta: {
-                                    _field:
-                                        fieldName,
-                                    _operator:
-                                        operator
-                                }
-                            }
-                        );
-                    }
-
-                    translated[mongoOperator] = operand;
-                }
-
-                if (Object.keys(translated).length > 0) {
-                    out[fieldName] = translated;
-                }
-                continue;
+            if (scalar(value)) { out[field] = value; continue; }
+            if (!_xu.is_plain_object(value) || Object.keys(value).length !== 1) {
+                throw this.providerError("E_ENTITY_MONGO_QUERY_UNSUPPORTED", "Expected one portable operator per field");
             }
-
-            out[fieldName] = value;
+            const [operator, operand] = Object.entries(value)[0];
+            if (!Object.hasOwn(operators, operator) || (operator === "_in"
+                ? !Array.isArray(operand) || !operand.every(scalar) : !scalar(operand))) {
+                throw this.providerError("E_ENTITY_MONGO_QUERY_UNSUPPORTED", "Unsupported query operator or operand");
+            }
+            out[field] = { [operators[operator]]: operand };
         }
-
         return out;
     }
 
@@ -464,14 +500,12 @@ export class MongoEntityProvider implements EntityProvider {
         ) {
             return this.providerError(
                 "E_ENTITY_MONGO_CONSTRAINT",
-                err?.message ?? "Mongo duplicate key constraint failed",
+                "Mongo unique constraint failed",
                 {
                     _mongo_code:
                         err?.code,
                     _key_pattern:
-                        err?.keyPattern,
-                    _key_value:
-                        err?.keyValue
+                        err?.keyPattern
                 }
             );
         }
@@ -479,7 +513,7 @@ export class MongoEntityProvider implements EntityProvider {
         if (err?.name === "ValidationError") {
             return this.providerError(
                 "E_ENTITY_MONGO_VALIDATION",
-                err?.message ?? "Mongo validation failed",
+                "Mongo validation failed",
                 {
                     _errors:
                         err?.errors
@@ -492,7 +526,7 @@ export class MongoEntityProvider implements EntityProvider {
         if (err?.name === "CastError") {
             return this.providerError(
                 "E_ENTITY_MONGO_CAST",
-                err?.message ?? "Mongo cast failed",
+                "Mongo cast failed",
                 {
                     _path:
                         err?.path,
@@ -506,9 +540,10 @@ export class MongoEntityProvider implements EntityProvider {
     }
 
     async add(data: any) {
-        const input = {
-            ...(data ?? {})
-        };
+        const input = this.prepareInput(data);
+        const now = new Date().toISOString();
+        input._created_at ??= now;
+        input._updated_at ??= now;
 
         if (!input._id) {
             input._id = _xu.guid();
@@ -556,7 +591,11 @@ export class MongoEntityProvider implements EntityProvider {
         const limit =
             options._limit ?? 100000;
 
-        const data =
+        if (!Number.isSafeInteger(skip) || skip < 0 || !Number.isSafeInteger(limit) || limit < 0) {
+            throw this.providerError("E_ENTITY_MONGO_QUERY_UNSUPPORTED", "Pagination requires non-negative safe integers");
+        }
+        const sort = this.translateSort(options);
+        const data = limit === 0 ? [] :
             this.normalizeRawRecords(
                 await this._xdb_object.findRaw(
                     filter,
@@ -566,7 +605,7 @@ export class MongoEntityProvider implements EntityProvider {
                         _limit:
                             limit,
                         _sort:
-                            this.translateSort(options._sort),
+                            sort,
                         _no_ignore:
                             true
                     }
@@ -608,16 +647,12 @@ export class MongoEntityProvider implements EntityProvider {
     }
 
     async update(filter: any, updates: any) {
+        const translated = this.translateFilter(filter, true);
+        const prepared = this.prepareInput(updates, true);
+        prepared._updated_at = new Date().toISOString();
         try {
-            const result =
-                await this._xdb_object.updateManyRaw(
-                this.translateFilter(filter),
-                updates,
-                {
-                    _no_ignore:
-                    true
-                }
-            );
+            const result = await this._xdb_object.updateManyRaw(translated, prepared,
+                { _no_ignore: true, _run_validators: true });
 
             return {
                 ...result,
@@ -631,7 +666,7 @@ export class MongoEntityProvider implements EntityProvider {
 
     async delete(filter: any) {
         return await this._xdb_object.deleteManyRaw(
-            this.translateFilter(filter)
+            this.translateFilter(filter, true)
         );
     }
 
@@ -709,7 +744,7 @@ export class MongoEntityProvider implements EntityProvider {
                     throw new Error(`Field ${fieldName} not in schema`);
                 }
 
-                if (field._type !== "Hash") {
+                if (this.fieldType(field) !== "hash") {
                     throw new Error(`Field ${fieldName} is not a Hash field`);
                 }
 
