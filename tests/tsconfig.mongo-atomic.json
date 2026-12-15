@@ -1,0 +1,10 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "rootDir": "../src",
+    "outDir": "../.diagnostics/build",
+    "declaration": false,
+    "declarationMap": false
+  },
+  "include": ["../src/XEntityManager/EntityProviderConformanceTests.ts"]
+}

@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import type { Connection } from "mongoose";
 import { XError, _xlog } from "@xpell/core";
 import { _xs } from "@xpell/node-core";
+import { resolveMongoAtomicPolicy, type MongoAtomicPolicy } from "./MongoLocalUnit.js";
 
 export type MongoConnectionName = string;
 
@@ -10,6 +11,8 @@ export type MongoConnectionConfig = {
     _uri_env?: string;
     _db_name?: string;
     _options?: Record<string, any>;
+    /** Trusted host settings only; never read from an entity definition or command. */
+    _transactions?: MongoAtomicPolicy;
 };
 
 export type MongoConnectionState =
@@ -234,6 +237,10 @@ export class MongoConnectionManager {
         return this._connections.get(normalized)?._state ?? "idle";
     }
 
+    getAtomicPolicy(name?: string): MongoAtomicPolicy | undefined {
+        return this._connections.get(normalizeMongoConnectionName(name))?._config._transactions;
+    }
+
     private bindConnectionEvents(entry: MongoConnectionEntry) {
         const connection =
             entry._connection as any;
@@ -274,16 +281,36 @@ export class MongoConnectionManager {
         const existing =
             this._connections.get(normalized);
 
-        if (existing?._connection) {
-            return existing._connection;
-        }
-
         if (existing?._promise) {
             return existing._promise;
         }
 
-        const config =
-            this.resolveConnectionConfig(normalized);
+        if (existing?._connection) {
+            return existing._connection;
+        }
+
+        const resolved = this.resolveConnectionConfig(normalized);
+        const policy = resolveMongoAtomicPolicy(resolved._transactions);
+        const config = { ...resolved, _transactions: policy, _options: { ...resolved._options } };
+        if (policy) {
+            const required = { retryReads: false, retryWrites: false, maxAdaptiveRetries: 0,
+                monitorCommands: true,
+                socketTimeoutMS: policy._timeout_ms, connectTimeoutMS: policy._timeout_ms,
+                waitQueueTimeoutMS: policy._timeout_ms, serverSelectionTimeoutMS: policy._timeout_ms,
+                bufferCommands: false, autoCreate: false, autoIndex: false };
+            for (const [key, value] of Object.entries(required)) {
+                if (Object.hasOwn(config._options, key) && config._options[key] !== value) {
+                    throw new XError("E_ENTITY_MONGO_ATOMIC_CONFIG", "E_ENTITY_MONGO_ATOMIC_CONFIG");
+                }
+            }
+            Object.assign(config._options, required);
+            if (config._db_name && config._db_name !== policy._database) {
+                throw new XError("E_ENTITY_MONGO_ATOMIC_CONFIG", "E_ENTITY_MONGO_ATOMIC_CONFIG");
+            }
+            config._db_name = policy._database;
+        }
+        Object.freeze(config._options);
+        Object.freeze(config);
 
         const entry: MongoConnectionEntry = {
             _name:

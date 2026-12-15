@@ -107,6 +107,8 @@ export {
 } from "./XServer/XWebServer.js";
 export { XNode, type XNodeOptions } from "./XServer/XNode.js";
 export { createPostgreSQLRuntime } from "./XEntityManager/PostgreSQLRuntime.js";
+export { initializeMongoAtomicStore } from "./XEntityManager/MongoEntityProvider.js";
+export type { MongoAtomicPolicy } from "./XEntityManager/MongoLocalUnit.js";
 export type { PostgreSQLOwnerOptions, PostgreSQLOwnerPolicy, PostgreSQLStoreOwner, PostgreSQLWritePause } from "./XEntityManager/PostgreSQLOwnership.js";
 export { assertPostgreSQLStoreOwner } from "./XEntityManager/PostgreSQLOwnership.js";
 export { inspectPostgreSQLStore, dumpPostgreSQLStore, restorePostgreSQLStore } from "./XEntityManager/PostgreSQLNativeBackup.js";

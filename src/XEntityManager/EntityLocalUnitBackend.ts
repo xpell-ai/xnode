@@ -3,6 +3,7 @@ import bcrypt from "bcryptjs";
 import type { EntityProvider } from "./EntityProvider.js";
 import { SQLiteEntityProvider } from "./SQLiteEntityProvider.js";
 import { PostgreSQLEntityProvider } from "./PostgreSQLEntityProvider.js";
+import { MongoEntityProvider } from "./MongoEntityProvider.js";
 import { localUnitCanonical, localUnitError, type EntityLocalUnit, type EntityLocalUnitCapacityLimits, type EntityLocalUnitHashPolicy,
     type EntityLocalUnitOwnerContext, type EntityLocalUnitStoreIdentity, type EntityLocalUnitOwnership } from "./EntityLocalUnit.js";
 
@@ -19,7 +20,7 @@ export type LocalUnitResult = {
     _durability: Record<string, unknown>; _ownership?: EntityLocalUnitOwnership;
 };
 export type NativeLocalUnitBackend = {
-    _backend: "sqlite" | "postgresql";
+    _backend: "sqlite" | "postgresql" | "mongo";
     createDefaults(entity: string, input: Record<string, unknown>): Record<string, unknown>;
     verify(options: LocalUnitExecution): Promise<EntityLocalUnitStoreIdentity>;
     ownership(options: LocalUnitExecution): EntityLocalUnitOwnership;
@@ -98,6 +99,14 @@ export function resolveNativeLocalUnitBackend(providers: ReadonlyMap<string, Ent
             createDefaults: (name: string, input: Record<string, unknown>) => PostgreSQLEntityProvider.localUnitCreateDefaults(pg.get(name)!, input),
             verify: (o: LocalUnitExecution) => PostgreSQLEntityProvider.verifyLocalUnit(pg, o),
             commit: (unit: EntityLocalUnit, o: LocalUnitExecution) => PostgreSQLEntityProvider.commitLocalUnit(pg, unit, o) });
+    }
+    if (list.every(p => p instanceof MongoEntityProvider)) {
+        const mongo = providers as ReadonlyMap<string, MongoEntityProvider>;
+        return Object.freeze({ _backend: "mongo" as const,
+            ownership: (o: LocalUnitExecution) => MongoEntityProvider.localUnitOwnership(o),
+            createDefaults: (name: string, input: Record<string, unknown>) => MongoEntityProvider.localUnitCreateDefaults(mongo.get(name)!, input),
+            verify: (o: LocalUnitExecution) => MongoEntityProvider.verifyLocalUnit(mongo, o),
+            commit: (unit: EntityLocalUnit, o: LocalUnitExecution) => MongoEntityProvider.commitLocalUnit(mongo, unit, o) });
     }
     throw localUnitError("E_ENTITY_LOCAL_UNIT_STORAGE");
 }

@@ -1,0 +1,219 @@
+{
+  "status": "Qualification accepted by Yehudit; final scoped review passed and branch delivery authorized. No main merge or activation approval.",
+  "date": "2026-12-15",
+  "repository": "xpell-ai/xnode",
+  "branch": "codex/mongo-crud-corrections",
+  "main_unchanged": "d128af11e44c4d96a65d727eb59b884ef45866b9",
+  "tracking_issue": "https://github.com/AimeVerse/aime-operations/issues/171",
+  "human_reviewer": "Yehudit-Miryam",
+  "executor": "Yehudit's Codex Desktop",
+  "scope": [
+    "native MongoDB explicit sessions",
+    "persisted app/environment barrier for units and ordinary CRUD",
+    "exact present/absent guards and rollback",
+    "majority-journaled native acknowledgement verification",
+    "existing EntityLocalUnit validation/capacity/Hash/receipt/result contracts",
+    "unfenced ownership only",
+    "standalone compatibility with explicit atomic rejection"
+  ],
+  "authority": {
+    "record": "effective-1 with later owner/U1 records",
+    "policy": "complete Git v0.4 including section 14",
+    "policy_commit": "29dafc363864f03ee0987c455624f44f694d48bf",
+    "verified_sha256": "00843da0bb54e96a2a5cd20d13610dc1477a7acf10e5d91fa241dfb282119256",
+    "standing_engineering_delegation": "AimeVerse/aime-operations#47 issuecomment-6976918408",
+    "specific_scope": "Yehudit Phase 2 implementation/fixture approval, qualification acceptance and final review/commit/push authorization in Codex chat, recorded in #171."
+  },
+  "environment": {
+    "node": "22.23.4",
+    "mongoose": "9.12.1",
+    "mongodb_driver": "7.8.0",
+    "typescript": "5.9.3",
+    "mongo_image": "docker.io/library/mongo@sha256:a41c17abd625b1417858c7c316906cf295f219a8d2fa19340b96be04b3233908",
+    "mongo_server": "8.0.40 from accepted immutable image",
+    "fixtures": "separate three-member disk-backed replica set and standalone; synthetic data only"
+  },
+  "validation": {
+    "scoped_typecheck": {
+      "command": "node node_modules/typescript/bin/tsc -p tests/tsconfig.mongo-atomic.json",
+      "exit_code": 0
+    },
+    "full_typecheck": {
+      "command": "node node_modules/typescript/bin/tsc -p tsconfig.json --noEmit",
+      "exit_code": 2,
+      "errors": [
+        "src/XServer/XNode.ts(289,57): TS2554 Expected 0-1 arguments, but got 2."
+      ],
+      "classification": "Independently reproduced byte-identically on reviewed baseline and delivery candidate with the same dependencies; unrelated unchanged XNode/Core declaration mismatch."
+    },
+    "diff_check": "PASS",
+    "test_reports": {
+      "native_atomic": {
+        "tests": 34,
+        "pass": 34,
+        "fail": 0,
+        "skipped": 0,
+        "cancelled": 0,
+        "local_evidence": ".diagnostics/mongo171-final-native.tap",
+        "sha256": "76e3a21b63c42b971e6a4fb9797df46cbe136b537ddf551f90041fe600f9b499"
+      },
+      "standalone": {
+        "tests": 25,
+        "pass": 25,
+        "fail": 0,
+        "skipped": 0,
+        "cancelled": 0,
+        "local_evidence": ".diagnostics/mongo171-standalone-final.tap",
+        "sha256": "0b1c1a233b378fc8b45129e648c421a78f891625235180d370548e4315b2b52f"
+      },
+      "shared": {
+        "tests": 142,
+        "pass": 142,
+        "fail": 0,
+        "skipped": 0,
+        "cancelled": 0,
+        "local_evidence": ".diagnostics/mongo171-shared-verified.tap",
+        "sha256": "1ba194eddffa8832ed93d99110ae5187e3e859e3a4ef8aef505eb1721db4943a"
+      },
+      "primary_loss_supplement": {
+        "tests": 1,
+        "pass": 1,
+        "fail": 0,
+        "skipped": 0,
+        "cancelled": 0,
+        "local_evidence": ".diagnostics/mongo171-primary-os-verified.tap",
+        "sha256": "ad90726a62e0d737c4ea05b2b03864b80f494d0a39f0d6035467d39c7a97b0ea"
+      }
+    },
+    "distinct_final_suite_tests": 201,
+    "distinct_final_suite_failures": 0,
+    "distinct_final_suite_skips": 0,
+    "supplemental_note": "OS-verified primary loss is one additional execution of an existing case, not a new distinct case.",
+    "test_evidence_reuse": "All accepted source and raw report hashes verified; no native/shared test reruns for delivery."
+  },
+  "commands": {
+    "native_atomic": "XNODE_MONGO_ATOMIC_TEST=yes node --test --test-concurrency=1 --test-timeout=240000 tests/mongo-local-unit.test.mjs tests/mongo-local-unit-concurrency.test.mjs tests/mongo-local-unit-durability.test.mjs",
+    "standalone": "XNODE_MONGO_NATIVE_TEST=yes XNODE_MONGO_NATIVE_URI='mongodb://127.0.0.1:27174/xnode171_standalone?directConnection=true' node --test --test-concurrency=1 tests/mongo-provider.test.mjs",
+    "shared": "node --test tests/entity-provider-conformance.test.mjs tests/local-unit.test.mjs tests/hash-local-unit.test.mjs tests/local-unit-durability-contract.test.mjs tests/sqlite-input-validation.test.mjs tests/sqlite-ordering.test.mjs",
+    "stronger_primary_loss": "XNODE_MONGO_ATOMIC_TEST=yes node --test --test-concurrency=1 --test-timeout=120000 --test-name-pattern='primary election' tests/mongo-local-unit-durability.test.mjs"
+  },
+  "resolved_qualification_issues": [
+    "Normalization-only legacy mock updated for initialized-connection precondition.",
+    "Socket/selection/queue/commit limits replace ineffective deprecated driver timeoutMS.",
+    "Shutdown quiescence/probe refusal was not proof of majority loss; exact owned mongod processes are now OS-paused and verified.",
+    "Transient stepdown/election observation strengthened to verified primary process loss.",
+    "Combined file timeout increased to 240 seconds.",
+    "Unproven driver-resolved-promise assertion removed: actual wire write-concern error is rejected and no driver bug is claimed."
+  ],
+  "provenance_limits": [
+    "Existing isolated baseline package entrypoint reused alongside freshly compiled affected provider graph.",
+    "No clean full package/npm consumer/CI qualification.",
+    "Unchanged PostgreSQL native evidence reused; existing PostgreSQL service was not tested or changed.",
+    "No fenced ownership, Router financial readiness, sharded deployment, arbitrary-writer or hardware/media failure claim."
+  ],
+  "preservation": {
+    "issue165_worktree": "clean, unchanged at cd0128ae25b4f0028c1223715aa4ba1bb589c3b9",
+    "original_checkout": "codex/postgresql-support at d128af1; existing modified package.json preserved",
+    "package_and_tsconfig_diff": "none",
+    "shared_dependencies_or_sdk_activation": "none",
+    "main_merge": "none",
+    "commit_or_push": "Authorized after final scoped review; final commit and remote verification recorded in #171 HANDOFF.",
+    "task_fixtures": "ownership-checked utility start/stop PASS; both stopped, disk volumes retained",
+    "existing_services": "Existing MongoDB and PostgreSQL services preserved; no service/database operations during final delivery review."
+  },
+  "project_sync": {
+    "issue_labels": [
+      "status:in-progress",
+      "executor:codex"
+    ],
+    "verified_project_fields": false,
+    "workflow_result": "existing status and executor jobs failed with unknown owner type",
+    "runs": [
+      49496414196,
+      49496414232
+    ],
+    "repair_attempted": false
+  },
+  "next_action": "Deliver reviewed scoped commit to codex/mongo-crud-corrections, verify remote and final #171 HANDOFF; keep main unmerged and Issue open for remaining review/merge decisions.",
+  "accepted_review_head_and_remote": "e47a3b949ef6ea24d5956890e41d9d69125da40d",
+  "accepted_review_receipt_sha256": "d7de04ec28e7ca26ced6f98d32b3cfea333eeb1405778a2507731dc8716c5676",
+  "accepted_source_sha256_excluding_review_receipt": {
+    "docs/architecture/entity-provider-portable-v1.md": "76fad15a488e917ba60f77700d992ce44cb1e7dcae673bed10c18345b42d5f19",
+    "docs/architecture/mongodb-entity-local-unit-v1.md": "db22450c303880124bd13ded89ff3528b78c726f37fc07fcc38203151fbd2150",
+    "src/XDB/XDBObject.ts": "e42ff0865e58a268545d8d31d9efd28f34df732ff6f17ba8c55ea6e4b8c056b2",
+    "src/XEntityManager/EntityLocalUnit.ts": "dcae94ea1eea29646144770f93917948a1de2bf5393b9c1fa3a7b87e1a6c5b36",
+    "src/XEntityManager/EntityLocalUnitBackend.ts": "c387bf1334a29022818f1e16c0f44fa4cbe85e79f8001e6b74319a657157cce6",
+    "src/XEntityManager/EntityProviderConformanceTests.ts": "8e2fd2c7e323c7e184cc0bc1595f59a9d0aa6e95054a9fd489845d8b1a5caf40",
+    "src/XEntityManager/MongoConnectionManager.ts": "5aa415fa8be19734b4db8941a9cf105ef65a03caf14d8c2066d3e95a704190be",
+    "src/XEntityManager/MongoEntityProvider.ts": "1966e71bef8166ec4675e62a216d482ad680f59f5dedd5d09890c120d86a7c02",
+    "src/XEntityManager/MongoLocalUnit.ts": "e1cdd72e59d2a84255641e2aac83676c9b6d557b73a5d91ceb2cdc37000a280e",
+    "src/XEntityManager/XEntityManager.ts": "6285a322760d7750e5313e4fb7b5c2e445b0ceafaf848d60c19d787c211897de",
+    "src/index.ts": "856127b8b2b80fcce90c76b3710b5ec6db4a50892ece49b1bb86627f91a5edfe",
+    "tests/mongo-local-unit-concurrency.test.mjs": "ddc65c706e647a9d4d3ea1f1f16715275c4febe77e5e6adb9ca113679da29cce",
+    "tests/mongo-local-unit-durability.test.mjs": "42e304d6069b0fe026ca1c5ed0b3a9a0fb549673a4e2bf089c55fde27e554185",
+    "tests/mongo-local-unit-fixture.mjs": "91704a774b7bfe1d402063d4d098f4830454007f129b9770be050e546f4b2cfe",
+    "tests/mongo-local-unit-process.mjs": "997cfd031580a50b8d3e1ffe1c690462d45cde5da017c42b8dbf1b73cb3240df",
+    "tests/mongo-local-unit-proxy.mjs": "8c2c0b5a6d53dc6fafd7dbe91f250f30d310eb9362b9a02b83ee21bfb1db9361",
+    "tests/mongo-local-unit-worker.mjs": "1ab7c0d2c7cfb6628f0d8973cab54ad32c3666aa9b1cc21e05362903636fb0d2",
+    "tests/mongo-local-unit.test.mjs": "de506f03ef53be120000651bfa7819e97351777099447b775f94db764991dec2",
+    "tests/mongo-native-fixture.mjs": "541a8ab54844a93623886e83e3fe603a39ee6d20d33752b7d0da067c4e21160b",
+    "tests/mongo-provider.test.mjs": "1ed175b94cf0cb6e1164d1d4e3e44cd4f290cc2d3fc8950fe2b4a8fc16b54c01",
+    "tests/tsconfig.mongo-atomic.json": "11ddc2bcd19a2ec7f5261d93b4d7fe5397eecc3cc13f7d96336d0d233b867c8a"
+  },
+  "final_review": {
+    "blocking_defects": 0,
+    "runtime_or_test_source_changes_since_accepted_qualification": false,
+    "accepted_source_hashes_verified": 21,
+    "accepted_report_hashes_verified": 4,
+    "reviewed_main": "d128af11e44c4d96a65d727eb59b884ef45866b9",
+    "incoming_main_commits": 0,
+    "baseline_typecheck_identical": true,
+    "sanitized_evidence": "mongodb-entity-local-unit-v1-evidence.json",
+    "sanitized_evidence_sha256": "aee5261dc708d6810fd0058b0f1ee0bcbf00a0edbf77fa4b81a834b79d9b6e63",
+    "ownership": "unfenced",
+    "acceptance_mapping": {
+      "native_admission_sessions_and_durability": "MongoLocalUnit connection/session kernel and matched COMMIT acknowledgement; accepted native command and wire tests.",
+      "concurrency_exact_guards_and_rollback": "MongoEntityProvider unit and ordinary CRUD barrier; accepted independent-process, absence-cycle, unique/append-only and five-write rollback tests.",
+      "existing_contracts_and_result_validation": "Existing EntityLocalUnit validation, capacity, Hash/grants/lease/expiry/schema and manager result validator; accepted native/shared suites.",
+      "qualification": "34 native +25 standalone +142 shared accepted PASS; stronger primary-loss repetition preserved separately.",
+      "preservation": "No dependency/configuration/service/Router/main or #165 changes; standalone CRUD retained and atomic requests explicitly rejected.",
+      "review_gate": "Original uncommitted/unpushed review handoff accepted by Yehudit before delivery authorization."
+    },
+    "remaining_merge_requirements": [
+      "Repository PR and human review",
+      "Applicable required repository/CI checks; no CI execution is claimed here",
+      "Resolve or explicitly accept the existing full-package TS2554/build limitation",
+      "Explicit authorization to merge into main"
+    ],
+    "merge_policy_visibility": {
+      "main_protected": true,
+      "open_pull_requests_for_branch": 0,
+      "full_branch_protection_read": "403 Resource not accessible by integration",
+      "required_checks": "Branch summary has no required status contexts; full protection/review requirements require an authorized repository viewer. No bypass or merge attempted."
+    }
+  },
+  "delivery_source_sha256_excluding_this_receipt": {
+    "docs/architecture/entity-provider-portable-v1.md": "76fad15a488e917ba60f77700d992ce44cb1e7dcae673bed10c18345b42d5f19",
+    "docs/architecture/mongodb-entity-local-unit-v1-evidence.json": "aee5261dc708d6810fd0058b0f1ee0bcbf00a0edbf77fa4b81a834b79d9b6e63",
+    "docs/architecture/mongodb-entity-local-unit-v1.md": "32d8b0ebee139b77e194f9e0b774e7c3db212e71c0aee16e40e7f4ca21ca1b02",
+    "src/XDB/XDBObject.ts": "e42ff0865e58a268545d8d31d9efd28f34df732ff6f17ba8c55ea6e4b8c056b2",
+    "src/XEntityManager/EntityLocalUnit.ts": "dcae94ea1eea29646144770f93917948a1de2bf5393b9c1fa3a7b87e1a6c5b36",
+    "src/XEntityManager/EntityLocalUnitBackend.ts": "c387bf1334a29022818f1e16c0f44fa4cbe85e79f8001e6b74319a657157cce6",
+    "src/XEntityManager/EntityProviderConformanceTests.ts": "8e2fd2c7e323c7e184cc0bc1595f59a9d0aa6e95054a9fd489845d8b1a5caf40",
+    "src/XEntityManager/MongoConnectionManager.ts": "5aa415fa8be19734b4db8941a9cf105ef65a03caf14d8c2066d3e95a704190be",
+    "src/XEntityManager/MongoEntityProvider.ts": "1966e71bef8166ec4675e62a216d482ad680f59f5dedd5d09890c120d86a7c02",
+    "src/XEntityManager/MongoLocalUnit.ts": "e1cdd72e59d2a84255641e2aac83676c9b6d557b73a5d91ceb2cdc37000a280e",
+    "src/XEntityManager/XEntityManager.ts": "6285a322760d7750e5313e4fb7b5c2e445b0ceafaf848d60c19d787c211897de",
+    "src/index.ts": "856127b8b2b80fcce90c76b3710b5ec6db4a50892ece49b1bb86627f91a5edfe",
+    "tests/mongo-local-unit-concurrency.test.mjs": "ddc65c706e647a9d4d3ea1f1f16715275c4febe77e5e6adb9ca113679da29cce",
+    "tests/mongo-local-unit-durability.test.mjs": "42e304d6069b0fe026ca1c5ed0b3a9a0fb549673a4e2bf089c55fde27e554185",
+    "tests/mongo-local-unit-fixture.mjs": "91704a774b7bfe1d402063d4d098f4830454007f129b9770be050e546f4b2cfe",
+    "tests/mongo-local-unit-process.mjs": "997cfd031580a50b8d3e1ffe1c690462d45cde5da017c42b8dbf1b73cb3240df",
+    "tests/mongo-local-unit-proxy.mjs": "8c2c0b5a6d53dc6fafd7dbe91f250f30d310eb9362b9a02b83ee21bfb1db9361",
+    "tests/mongo-local-unit-worker.mjs": "1ab7c0d2c7cfb6628f0d8973cab54ad32c3666aa9b1cc21e05362903636fb0d2",
+    "tests/mongo-local-unit.test.mjs": "de506f03ef53be120000651bfa7819e97351777099447b775f94db764991dec2",
+    "tests/mongo-native-fixture.mjs": "541a8ab54844a93623886e83e3fe603a39ee6d20d33752b7d0da067c4e21160b",
+    "tests/mongo-provider.test.mjs": "1ed175b94cf0cb6e1164d1d4e3e44cd4f290cc2d3fc8950fe2b4a8fc16b54c01",
+    "tests/tsconfig.mongo-atomic.json": "11ddc2bcd19a2ec7f5261d93b4d7fe5397eecc3cc13f7d96336d0d233b867c8a"
+  }
+}

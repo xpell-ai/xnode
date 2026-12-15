@@ -1,0 +1,1089 @@
+{
+  "schema": 1,
+  "date": "2026-12-15",
+  "purpose": "Sanitized summaries derived from accepted qualification; native/shared tests were not rerun for delivery.",
+  "accepted_review_receipt_sha256": "d7de04ec28e7ca26ced6f98d32b3cfea333eeb1405778a2507731dc8716c5676",
+  "derivation": "Source TAP SHA-256 verified. Only test ordinal, name, PASS status and aggregate counts retained. Stdout, timings and workstation/environment details omitted. Raw diagnostics remain local and unchanged.",
+  "distinct_final_suite_tests": 201,
+  "supplement_note": "primary_loss_supplement repeats an existing case; it is excluded from the distinct count.",
+  "accepted_reports": {
+    "native_atomic": {
+      "tests": 34,
+      "pass": 34,
+      "fail": 0,
+      "skipped": 0,
+      "cancelled": 0,
+      "sha256": "76e3a21b63c42b971e6a4fb9797df46cbe136b537ddf551f90041fe600f9b499",
+      "cases": [
+        {
+          "number": 1,
+          "name": "independent processes compete on full expected records with one winner and no replay",
+          "status": "PASS"
+        },
+        {
+          "number": 2,
+          "name": "expected-absence cycle cannot produce two successful disjoint writes",
+          "status": "PASS"
+        },
+        {
+          "number": 3,
+          "name": "present-guard write skew and ordinary CRUD use the same persisted barrier",
+          "status": "PASS"
+        },
+        {
+          "number": 4,
+          "name": "guard-only unit protects absence against ordinary creates and deletes",
+          "status": "PASS"
+        },
+        {
+          "number": 5,
+          "name": "independent scope anchors in the same database allow concurrent progress",
+          "status": "PASS"
+        },
+        {
+          "number": 6,
+          "name": "actual worker SIGKILL at after_write_1 and replica-set restart preserve all-or-none effects",
+          "status": "PASS"
+        },
+        {
+          "number": 7,
+          "name": "actual worker SIGKILL at before_commit and replica-set restart preserve all-or-none effects",
+          "status": "PASS"
+        },
+        {
+          "number": 8,
+          "name": "actual worker SIGKILL at after_result and replica-set restart preserve all-or-none effects",
+          "status": "PASS"
+        },
+        {
+          "number": 9,
+          "name": "actual COMMIT wire loss before-server stays uncertain with one body and no commit retry",
+          "status": "PASS"
+        },
+        {
+          "number": 10,
+          "name": "actual COMMIT wire loss after-server stays uncertain with one body and no commit retry",
+          "status": "PASS"
+        },
+        {
+          "number": 11,
+          "name": "actual COMMIT wire loss write-concern-error stays uncertain with one body and no commit retry",
+          "status": "PASS"
+        },
+        {
+          "number": 12,
+          "name": "majority-journaled confirmed effects survive primary election and allow a fresh explicit unit",
+          "status": "PASS"
+        },
+        {
+          "number": 13,
+          "name": "loss of replica-set majority cannot produce a confirmed receipt or body replay",
+          "status": "PASS"
+        },
+        {
+          "number": 14,
+          "name": "native session commits two entities with exact majority-journaled unfenced receipt and one COMMIT",
+          "status": "PASS"
+        },
+        {
+          "number": 15,
+          "name": "native whole-unit rollback at after_prepare",
+          "status": "PASS"
+        },
+        {
+          "number": 16,
+          "name": "native whole-unit rollback at after_guards",
+          "status": "PASS"
+        },
+        {
+          "number": 17,
+          "name": "native whole-unit rollback at after_write_1",
+          "status": "PASS"
+        },
+        {
+          "number": 18,
+          "name": "native whole-unit rollback at after_write_2",
+          "status": "PASS"
+        },
+        {
+          "number": 19,
+          "name": "native whole-unit rollback at before_commit",
+          "status": "PASS"
+        },
+        {
+          "number": 20,
+          "name": "exact present/null/absent guards and stale snapshots reject without effects",
+          "status": "PASS"
+        },
+        {
+          "number": 21,
+          "name": "late unique failure aborts earlier writes; ordinary multi-update is atomic too",
+          "status": "PASS"
+        },
+        {
+          "number": 22,
+          "name": "authority, neutral contract negotiation, limits and append-only rules remain closed",
+          "status": "PASS"
+        },
+        {
+          "number": 23,
+          "name": "expanded five-write transaction rolls back after write 1",
+          "status": "PASS"
+        },
+        {
+          "number": 24,
+          "name": "expanded five-write transaction rolls back after write 2",
+          "status": "PASS"
+        },
+        {
+          "number": 25,
+          "name": "expanded five-write transaction rolls back after write 3",
+          "status": "PASS"
+        },
+        {
+          "number": 26,
+          "name": "expanded five-write transaction rolls back after write 4",
+          "status": "PASS"
+        },
+        {
+          "number": 27,
+          "name": "expanded five-write transaction rolls back after write 5",
+          "status": "PASS"
+        },
+        {
+          "number": 28,
+          "name": "final expiry/schema checks abort and postcommit acknowledgement failure is uncertain",
+          "status": "PASS"
+        },
+        {
+          "number": 29,
+          "name": "committed malformed result is uncertain before notification or confirmed attestation",
+          "status": "PASS"
+        },
+        {
+          "number": 30,
+          "name": "Hash/default exact results reuse strict create-and-preserve policy and reject coercion",
+          "status": "PASS"
+        },
+        {
+          "number": 31,
+          "name": "native schema/index drift and changed store identity fail closed without repair",
+          "status": "PASS"
+        },
+        {
+          "number": 32,
+          "name": "implicit Mongoose array defaults cannot alter exact absent fields after native unit storage",
+          "status": "PASS"
+        },
+        {
+          "number": 33,
+          "name": "lease owner/epoch/version and final expiry reject; notifications follow only validated commits",
+          "status": "PASS"
+        },
+        {
+          "number": 34,
+          "name": "a local settings opt-out cannot register an unfenced raw-handle alias into an atomic store",
+          "status": "PASS"
+        }
+      ]
+    },
+    "standalone": {
+      "tests": 25,
+      "pass": 25,
+      "fail": 0,
+      "skipped": 0,
+      "cancelled": 0,
+      "sha256": "0b1c1a233b378fc8b45129e648c421a78f891625235180d370548e4315b2b52f",
+      "cases": [
+        {
+          "number": 1,
+          "name": "standalone rejects native atomic requests explicitly while retaining CRUD and indexes",
+          "status": "PASS"
+        },
+        {
+          "number": 2,
+          "name": "new collection has ready native indexes; generated ID never declares a redundant index",
+          "status": "PASS"
+        },
+        {
+          "number": 3,
+          "name": "existing collection with missing indexes rejects without building or repairing indexes",
+          "status": "PASS"
+        },
+        {
+          "number": 4,
+          "name": "incompatible index metadata does not change the live provider or native indexes",
+          "status": "PASS"
+        },
+        {
+          "number": 5,
+          "name": "canonical timestamps preserve supplied create values, update consistently and support range/sort",
+          "status": "PASS"
+        },
+        {
+          "number": 6,
+          "name": "legacy Mongo documents reject explicit reinitialization without timestamp conversion",
+          "status": "PASS"
+        },
+        {
+          "number": 7,
+          "name": "legacy XDBObject defaults retain camelCase timestamps and automatic-index options",
+          "status": "PASS"
+        },
+        {
+          "number": 8,
+          "name": "unsafe direct mutation filter undefined preserves records/indexes",
+          "status": "PASS"
+        },
+        {
+          "number": 9,
+          "name": "unsafe direct mutation filter null preserves records/indexes",
+          "status": "PASS"
+        },
+        {
+          "number": 10,
+          "name": "unsafe direct mutation filter [] preserves records/indexes",
+          "status": "PASS"
+        },
+        {
+          "number": 11,
+          "name": "unsafe direct mutation filter {} preserves records/indexes",
+          "status": "PASS"
+        },
+        {
+          "number": 12,
+          "name": "unsafe direct mutation filter {\"key\":{}} preserves records/indexes",
+          "status": "PASS"
+        },
+        {
+          "number": 13,
+          "name": "unsafe direct mutation filter {\"key\":{\"_eq\":{\"$ne\":\"x\"}}} preserves records/indexes",
+          "status": "PASS"
+        },
+        {
+          "number": 14,
+          "name": "unsafe direct mutation filter {\"key\":{\"_in\":[{\"$ne\":\"x\"}]}} preserves records/indexes",
+          "status": "PASS"
+        },
+        {
+          "number": 15,
+          "name": "unsafe direct mutation filter {\"key\":{\"_eq\":\"one\",\"_gt\":\"a\"}} preserves records/indexes",
+          "status": "PASS"
+        },
+        {
+          "number": 16,
+          "name": "unsafe direct mutation filter {\"unknown\":\"x\"} preserves records/indexes",
+          "status": "PASS"
+        },
+        {
+          "number": 17,
+          "name": "unknown/operator/immutable/invalid JSON input rejects with sanitized errors and no effects",
+          "status": "PASS"
+        },
+        {
+          "number": 18,
+          "name": "update validators reject bounds even when no record matches; valid finite fractions remain valid",
+          "status": "PASS"
+        },
+        {
+          "number": 19,
+          "name": "final cast numeric values cannot become non-finite after preliminary validation",
+          "status": "PASS"
+        },
+        {
+          "number": 20,
+          "name": "default/reverse/explicit/direct-ID ordering, zero limit and reconnect retain stable pages",
+          "status": "PASS"
+        },
+        {
+          "number": 21,
+          "name": "optional unique-index semantics stay unchanged and never acquire partial/sparse options",
+          "status": "PASS"
+        },
+        {
+          "number": 22,
+          "name": "review blocker: consistent field types (padded) and valid-value controls",
+          "status": "PASS"
+        },
+        {
+          "number": 23,
+          "name": "review blocker: consistent field types (canonical) and valid-value controls",
+          "status": "PASS"
+        },
+        {
+          "number": 24,
+          "name": "review blocker: invalid timestamp definitions reject before schema or record effects",
+          "status": "PASS"
+        },
+        {
+          "number": 25,
+          "name": "review blocker: omitted and explicit Date timestamp definitions remain valid",
+          "status": "PASS"
+        }
+      ]
+    },
+    "shared": {
+      "tests": 142,
+      "pass": 142,
+      "fail": 0,
+      "skipped": 0,
+      "cancelled": 0,
+      "sha256": "1ba194eddffa8832ed93d99110ae5187e3e859e3a4ef8aef505eb1721db4943a",
+      "cases": [
+        {
+          "number": 1,
+          "name": "existing xdb, memory, SQLite conformance and Mongo normalization regressions",
+          "status": "PASS"
+        },
+        {
+          "number": 2,
+          "name": "independent deeply frozen Hash descriptor and exact opt-in acknowledgements fail closed",
+          "status": "PASS"
+        },
+        {
+          "number": 3,
+          "name": "default bindings reject Hash creates and profile writes, but permit full Hash read guards",
+          "status": "PASS"
+        },
+        {
+          "number": 4,
+          "name": "provider bcrypt creation, ordinary bcrypt compatibility, profile preservation and sanitized events",
+          "status": "PASS"
+        },
+        {
+          "number": 5,
+          "name": "prehashed, invalid, truncated, missing and default plaintext credentials cannot enter atomic storage",
+          "status": "PASS"
+        },
+        {
+          "number": 6,
+          "name": "Hash authority cannot be selected through units, commands, transport context or mutable bootstrap input",
+          "status": "PASS"
+        },
+        {
+          "number": 7,
+          "name": "raw, prepared and result byte budgets and all non-Hash equality checks remain strict",
+          "status": "PASS"
+        },
+        {
+          "number": 8,
+          "name": "Hash five-write native failure at after_write_1 rolls back all rows",
+          "status": "PASS"
+        },
+        {
+          "number": 9,
+          "name": "Hash five-write native failure at after_write_2 rolls back all rows",
+          "status": "PASS"
+        },
+        {
+          "number": 10,
+          "name": "Hash five-write native failure at after_write_3 rolls back all rows",
+          "status": "PASS"
+        },
+        {
+          "number": 11,
+          "name": "Hash five-write native failure at after_write_4 rolls back all rows",
+          "status": "PASS"
+        },
+        {
+          "number": 12,
+          "name": "Hash five-write native failure at after_write_5 rolls back all rows",
+          "status": "PASS"
+        },
+        {
+          "number": 13,
+          "name": "Hash five-write native failure at before_commit rolls back all rows",
+          "status": "PASS"
+        },
+        {
+          "number": 14,
+          "name": "Hash uniqueness conflicts, full CAS conflicts and concurrent creates have no partial financial rows",
+          "status": "PASS"
+        },
+        {
+          "number": 15,
+          "name": "Hash preparation revalidates cas inside the transaction",
+          "status": "PASS"
+        },
+        {
+          "number": 16,
+          "name": "Hash preparation revalidates lease inside the transaction",
+          "status": "PASS"
+        },
+        {
+          "number": 17,
+          "name": "Hash preparation revalidates expiry inside the transaction",
+          "status": "PASS"
+        },
+        {
+          "number": 18,
+          "name": "Hash preparation revalidates registration inside the transaction",
+          "status": "PASS"
+        },
+        {
+          "number": 19,
+          "name": "Hash preparation revalidates schema inside the transaction",
+          "status": "PASS"
+        },
+        {
+          "number": 20,
+          "name": "no plaintext or fast proposal digest in SQLite/WAL, receipts, logs, errors or events",
+          "status": "PASS"
+        },
+        {
+          "number": 21,
+          "name": "explicit standard Hash creation retains the four-write limit and independent acknowledgements",
+          "status": "PASS"
+        },
+        {
+          "number": 22,
+          "name": "separate frozen input contract negotiates exact support without changing old descriptors or acknowledgements",
+          "status": "PASS"
+        },
+        {
+          "number": 23,
+          "name": "Hash create input ordinary-plaintext agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 24,
+          "name": "Hash create input single-character agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 25,
+          "name": "Hash create input whitespace-is-not-normalized agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 26,
+          "name": "Hash create input embedded-NUL agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 27,
+          "name": "Hash create input OPS1-48-character-bare-hex agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 28,
+          "name": "Hash create input MD5-shaped agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 29,
+          "name": "Hash create input SHA1-shaped agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 30,
+          "name": "Hash create input SHA256-shaped agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 31,
+          "name": "Hash create input uppercase-hex agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 32,
+          "name": "Hash create input 31-character-hex-is-plaintext agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 33,
+          "name": "Hash create input 72-character-bare-hex agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 34,
+          "name": "Hash create input 128-character-bare-hex agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 35,
+          "name": "Hash create input bcrypt-2a-looking agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 36,
+          "name": "Hash create input bcrypt-2b-looking agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 37,
+          "name": "Hash create input bcrypt-2y-looking agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 38,
+          "name": "Hash create input argon2id-looking agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 39,
+          "name": "Hash create input unsupported-numeric-modular-looking agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 40,
+          "name": "Hash create input unsupported-named-modular-looking agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 41,
+          "name": "Hash create input uppercase-modular-looking agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 42,
+          "name": "Hash create input unterminated-modular-prefix-is-plaintext agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 43,
+          "name": "Hash create input hyphenated-prefix-is-plaintext-under-current-policy agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 44,
+          "name": "Hash create input SHA-wrapper agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 45,
+          "name": "Hash create input SSHA-wrapper agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 46,
+          "name": "Hash create input SHA256-wrapper agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 47,
+          "name": "Hash create input MD5-wrapper agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 48,
+          "name": "Hash create input SMD5-wrapper agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 49,
+          "name": "Hash create input unknown-wrapper-is-plaintext-under-current-policy agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 50,
+          "name": "Hash create input leading-space-hex-is-not-trimmed agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 51,
+          "name": "Hash create input empty agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 52,
+          "name": "Hash create input null agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 53,
+          "name": "Hash create input number agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 54,
+          "name": "Hash create input boolean agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 55,
+          "name": "Hash create input object agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 56,
+          "name": "Hash create input array agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 57,
+          "name": "Hash create input explicit-undefined agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 58,
+          "name": "Hash create input boxed-string agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 59,
+          "name": "Hash create input symbol agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 60,
+          "name": "Hash create input bigint agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 61,
+          "name": "Hash create input 71-ASCII-bytes agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 62,
+          "name": "Hash create input 72-ASCII-bytes agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 63,
+          "name": "Hash create input 73-ASCII-bytes agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 64,
+          "name": "Hash create input 72-two-byte-UTF8 agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 65,
+          "name": "Hash create input 74-two-byte-UTF8 agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 66,
+          "name": "Hash create input 72-three-byte-UTF8 agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 67,
+          "name": "Hash create input 73-mixed-UTF8 agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 68,
+          "name": "Hash create input 72-four-byte-UTF8 agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 69,
+          "name": "Hash create input 76-four-byte-UTF8 agrees with preserved native preparation",
+          "status": "PASS"
+        },
+        {
+          "number": 70,
+          "name": "preflight rejects unknown policy without coercion, hashing, output leaks or storage effects",
+          "status": "PASS"
+        },
+        {
+          "number": 71,
+          "name": "preflight grants no commit ticket: native input, concurrency and full CAS are checked again",
+          "status": "PASS"
+        },
+        {
+          "number": 72,
+          "name": "supplied-input preflight does not change optional omission or profile-only preservation",
+          "status": "PASS"
+        },
+        {
+          "number": 73,
+          "name": "SQLite legacy result keys stay exact while explicit neutral binding adds the closed receipt",
+          "status": "PASS"
+        },
+        {
+          "number": 74,
+          "name": "SQLite refuses unknown contracts, copied ownership and contract fields inside unit JSON",
+          "status": "PASS"
+        },
+        {
+          "number": 75,
+          "name": "strict final result bounds apply only to explicitly opted-in SQLite units",
+          "status": "PASS"
+        },
+        {
+          "number": 76,
+          "name": "opt-in SQLite rechecks expiry immediately before COMMIT and preserves legacy timing",
+          "status": "PASS"
+        },
+        {
+          "number": 77,
+          "name": "new SQLite postcommit acknowledgement loss is uncertain while records remain committed",
+          "status": "PASS"
+        },
+        {
+          "number": 78,
+          "name": "SQLite rejects duplicate physical aliases \" effects \" for both contracts and preserves single aliases",
+          "status": "PASS"
+        },
+        {
+          "number": 79,
+          "name": "SQLite rejects duplicate physical aliases \"\uff45\uff46\uff46\uff45\uff43\uff54\uff53\" for both contracts and preserves single aliases",
+          "status": "PASS"
+        },
+        {
+          "number": 80,
+          "name": "SQLite rejects duplicate physical aliases \" \uff45\uff46\uff46\uff45\uff43\uff54\uff53 \" for both contracts and preserves single aliases",
+          "status": "PASS"
+        },
+        {
+          "number": 81,
+          "name": "opted-in SQLite null write is uncertain after an actual commit",
+          "status": "PASS"
+        },
+        {
+          "number": 82,
+          "name": "opted-in SQLite missing notifications is uncertain after an actual commit",
+          "status": "PASS"
+        },
+        {
+          "number": 83,
+          "name": "opted-in SQLite wrong event is uncertain after an actual commit",
+          "status": "PASS"
+        },
+        {
+          "number": 84,
+          "name": "opted-in SQLite wrong effect in both lists is uncertain after an actual commit",
+          "status": "PASS"
+        },
+        {
+          "number": 85,
+          "name": "opted-in SQLite accepts actual defaults, updates and legitimate null guards",
+          "status": "PASS"
+        },
+        {
+          "number": 86,
+          "name": "local unit commits two native entities and verifies FULL without changing legacy NORMAL",
+          "status": "PASS"
+        },
+        {
+          "number": 87,
+          "name": "local unit rolls back after_write_1",
+          "status": "PASS"
+        },
+        {
+          "number": 88,
+          "name": "local unit rolls back after_write_2",
+          "status": "PASS"
+        },
+        {
+          "number": 89,
+          "name": "local unit rolls back before_commit",
+          "status": "PASS"
+        },
+        {
+          "number": 90,
+          "name": "concurrent units, unique failure and stale expectations cannot leave partial writes",
+          "status": "PASS"
+        },
+        {
+          "number": 91,
+          "name": "append-only receipt blocks ordinary update/delete and schema downgrade",
+          "status": "PASS"
+        },
+        {
+          "number": 92,
+          "name": "unit boundary rejects forged authority, selectors, oversized data, invalid versions and unknown schemas",
+          "status": "PASS"
+        },
+        {
+          "number": 93,
+          "name": "binding rejects foreign providers/databases and schema changes",
+          "status": "PASS"
+        },
+        {
+          "number": 94,
+          "name": "transport context is rejected even with a genuine local key, and read-only grants cannot write",
+          "status": "PASS"
+        },
+        {
+          "number": 95,
+          "name": "actual scoped notifications happen only after commit and a lost response cannot roll back effects",
+          "status": "PASS"
+        },
+        {
+          "number": 96,
+          "name": "critical writer refuses a degraded synchronous setting",
+          "status": "PASS"
+        },
+        {
+          "number": 97,
+          "name": "public fixed profiles and acknowledgements are deeply immutable; old/missing capabilities fail negotiation",
+          "status": "PASS"
+        },
+        {
+          "number": 98,
+          "name": "omitted standard profile preserves 8/4 boundaries and binding/result shapes",
+          "status": "PASS"
+        },
+        {
+          "number": 99,
+          "name": "explicit standard acknowledgement and expanded 10/5 commit match the requested fixed profiles",
+          "status": "PASS"
+        },
+        {
+          "number": 100,
+          "name": "expanded limits reject eleven records, six writes, nine bound types and oversized UTF-8 payloads",
+          "status": "PASS"
+        },
+        {
+          "number": 101,
+          "name": "profile resolution precedes issuance; callers and commands cannot escalate a frozen binding",
+          "status": "PASS"
+        },
+        {
+          "number": 102,
+          "name": "expanded native transaction rolls back all five writes at after_write_1",
+          "status": "PASS"
+        },
+        {
+          "number": 103,
+          "name": "expanded native transaction rolls back all five writes at after_write_2",
+          "status": "PASS"
+        },
+        {
+          "number": 104,
+          "name": "expanded native transaction rolls back all five writes at after_write_3",
+          "status": "PASS"
+        },
+        {
+          "number": 105,
+          "name": "expanded native transaction rolls back all five writes at after_write_4",
+          "status": "PASS"
+        },
+        {
+          "number": 106,
+          "name": "expanded native transaction rolls back all five writes at after_write_5",
+          "status": "PASS"
+        },
+        {
+          "number": 107,
+          "name": "expanded native transaction rolls back all five writes at before_commit",
+          "status": "PASS"
+        },
+        {
+          "number": 108,
+          "name": "expanded concurrency, full guard CAS and fifth-write uniqueness cannot leave partial effects",
+          "status": "PASS"
+        },
+        {
+          "number": 109,
+          "name": "expanded lease owner/epoch/version/expiry fencing and Hash write restrictions remain enforced",
+          "status": "PASS"
+        },
+        {
+          "number": 110,
+          "name": "expanded lost acknowledgement keeps all effects and immutable receipt for reconciliation",
+          "status": "PASS"
+        },
+        {
+          "number": 111,
+          "name": "expanded binding and commit fail closed when journal_mode verification degrades",
+          "status": "PASS"
+        },
+        {
+          "number": 112,
+          "name": "expanded binding and commit fail closed when synchronous verification degrades",
+          "status": "PASS"
+        },
+        {
+          "number": 113,
+          "name": "expanded binding and commit fail closed when foreign_keys verification degrades",
+          "status": "PASS"
+        },
+        {
+          "number": 114,
+          "name": "create: normalized infinities reject before native effects; NaN still rejects",
+          "status": "PASS"
+        },
+        {
+          "number": 115,
+          "name": "create: non-finite Object/Array leaves reject without losing JSON data",
+          "status": "PASS"
+        },
+        {
+          "number": 116,
+          "name": "create: all undeclared own top-level keys reject with sanitized errors",
+          "status": "PASS"
+        },
+        {
+          "number": 117,
+          "name": "create: existing finite numeric coercions and indexed readback remain valid",
+          "status": "PASS"
+        },
+        {
+          "number": 118,
+          "name": "create: arbitrary nested keys, explicit JSON null and string literals remain valid",
+          "status": "PASS"
+        },
+        {
+          "number": 119,
+          "name": "update: normalized infinities reject before native effects; NaN still rejects",
+          "status": "PASS"
+        },
+        {
+          "number": 120,
+          "name": "update: non-finite Object/Array leaves reject without losing JSON data",
+          "status": "PASS"
+        },
+        {
+          "number": 121,
+          "name": "update: all undeclared own top-level keys reject with sanitized errors",
+          "status": "PASS"
+        },
+        {
+          "number": 122,
+          "name": "update: existing finite numeric coercions and indexed readback remain valid",
+          "status": "PASS"
+        },
+        {
+          "number": 123,
+          "name": "update: arbitrary nested keys, explicit JSON null and string literals remain valid",
+          "status": "PASS"
+        },
+        {
+          "number": 124,
+          "name": "create preserves defaults, omission/null, legacy IDs and allowed system timestamps",
+          "status": "PASS"
+        },
+        {
+          "number": 125,
+          "name": "ordinary Hash plaintext/prehashed handling and unique rejection remain unchanged",
+          "status": "PASS"
+        },
+        {
+          "number": 126,
+          "name": "number ascending: ties and OFFSET pages are deterministic",
+          "status": "PASS"
+        },
+        {
+          "number": 127,
+          "name": "number descending: ties and OFFSET pages are deterministic",
+          "status": "PASS"
+        },
+        {
+          "number": 128,
+          "name": "text ascending: ties and OFFSET pages are deterministic",
+          "status": "PASS"
+        },
+        {
+          "number": 129,
+          "name": "text descending: ties and OFFSET pages are deterministic",
+          "status": "PASS"
+        },
+        {
+          "number": 130,
+          "name": "all equal required values ascending: ties and OFFSET pages are deterministic",
+          "status": "PASS"
+        },
+        {
+          "number": 131,
+          "name": "all equal required values descending: ties and OFFSET pages are deterministic",
+          "status": "PASS"
+        },
+        {
+          "number": 132,
+          "name": "default: ties and OFFSET pages are deterministic",
+          "status": "PASS"
+        },
+        {
+          "number": 133,
+          "name": "reverse default: ties and OFFSET pages are deterministic",
+          "status": "PASS"
+        },
+        {
+          "number": 134,
+          "name": "creation ascending: ties and OFFSET pages are deterministic",
+          "status": "PASS"
+        },
+        {
+          "number": 135,
+          "name": "creation descending: ties and OFFSET pages are deterministic",
+          "status": "PASS"
+        },
+        {
+          "number": 136,
+          "name": "update ascending: ties and OFFSET pages are deterministic",
+          "status": "PASS"
+        },
+        {
+          "number": 137,
+          "name": "update descending: ties and OFFSET pages are deterministic",
+          "status": "PASS"
+        },
+        {
+          "number": 138,
+          "name": "ID ascending: ties and OFFSET pages are deterministic",
+          "status": "PASS"
+        },
+        {
+          "number": 139,
+          "name": "ID descending: ties and OFFSET pages are deterministic",
+          "status": "PASS"
+        },
+        {
+          "number": 140,
+          "name": "explicit sort overrides reverse: ties and OFFSET pages are deterministic",
+          "status": "PASS"
+        },
+        {
+          "number": 141,
+          "name": "empty/single tables, zero limit, direct ID SQL and existing sort parsing/guards",
+          "status": "PASS"
+        },
+        {
+          "number": 142,
+          "name": "EntityManager forwards ordering/metadata and preserves the direct-ID consumer scan",
+          "status": "PASS"
+        }
+      ]
+    },
+    "primary_loss_supplement": {
+      "tests": 1,
+      "pass": 1,
+      "fail": 0,
+      "skipped": 0,
+      "cancelled": 0,
+      "sha256": "ad90726a62e0d737c4ea05b2b03864b80f494d0a39f0d6035467d39c7a97b0ea",
+      "cases": [
+        {
+          "number": 1,
+          "name": "majority-journaled confirmed effects survive primary election and allow a fresh explicit unit",
+          "status": "PASS"
+        }
+      ]
+    }
+  },
+  "delivery_typecheck_comparison": {
+    "environment": "Same existing Node 22.23.4, TypeScript 5.9.3 and node_modules for both checks. Baseline source extracted from Git archive to an isolated directory; no worktree or dependency mutation.",
+    "baseline_commit": "e47a3b949ef6ea24d5956890e41d9d69125da40d",
+    "results": {
+      "baseline": {
+        "command": "node node_modules/typescript/bin/tsc -p tsconfig.json --noEmit",
+        "exit_code": 2,
+        "diagnostic": "src/XServer/XNode.ts(289,57): error TS2554: Expected 0-1 arguments, but got 2.",
+        "output_sha256": "1b62663d8e0ef177744e9c295ae115a3c1a8946aaceef013b7eef0c7dd3c8d41"
+      },
+      "candidate": {
+        "command": "node node_modules/typescript/bin/tsc -p tsconfig.json --noEmit",
+        "exit_code": 2,
+        "diagnostic": "src/XServer/XNode.ts(289,57): error TS2554: Expected 0-1 arguments, but got 2.",
+        "output_sha256": "1b62663d8e0ef177744e9c295ae115a3c1a8946aaceef013b7eef0c7dd3c8d41"
+      }
+    },
+    "identical": true,
+    "unchanged_xnode_blob": "c759241fa14d825493f9185af651fff70cde8f37",
+    "installed_core_declaration": "start(owner?: object): boolean;",
+    "cause": "Unchanged XNode start call supplies two arguments to the existing one-argument Core declaration.",
+    "unchanged_paths": [
+      "src/XServer/XNode.ts",
+      "package.json",
+      "package-lock.json",
+      "tsconfig.json"
+    ]
+  }
+}
