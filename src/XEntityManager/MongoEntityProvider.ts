@@ -1,4 +1,6 @@
 import bcrypt from "bcryptjs";
+import { randomUUID } from "node:crypto";
+import type { Connection, ClientSession } from "mongoose";
 import { XError } from "@xpell/core";
 import { _xu } from "@xpell/node-core";
 import XDBObject from "../XDB/XDBObject.js";
@@ -19,6 +21,12 @@ import {
     unsupportedEntityProviderCapabilityError
 } from "./EntityProvider.js";
 import { MongoConnections } from "./MongoConnectionManager.js";
+import { MONGO_ATOMIC_META, MONGO_ATOMIC_DURABILITY, assertMongoAtomicConnection, executeMongoAtomic,
+    mongoAtomicError, mongoAtomicScope, readMongoAtomicState, sameMongoAtomicState, verifyMongoAtomicConnection,
+    type MongoAtomicState, type MongoAtomicManifest } from "./MongoLocalUnit.js";
+import { assertEntityLocalUnitHashCreateInput, assertLocalUnitPhysicalTargets, localUnitCanonical, localUnitError,
+    localUnitHash, resolveLocalUnitHashPolicy, validateLocalUnit, type EntityLocalUnit } from "./EntityLocalUnit.js";
+import type { LocalUnitExecution, LocalUnitResult } from "./EntityLocalUnitBackend.js";
 
 const MONGO_HASH_FILTER_MAX_RECORDS = 25;
 
@@ -37,6 +45,9 @@ export class MongoEntityProvider implements EntityProvider {
     private _model_name: string;
     private _collection_name: string;
     private _index_signature?: string;
+    private _connection?: Connection;
+    private _atomic?: MongoAtomicState;
+    private _disposed = false;
 
     constructor(opts: MongoEntityProviderOptions) {
         this._definition = opts._definition;
@@ -254,6 +265,10 @@ export class MongoEntityProvider implements EntityProvider {
     }
 
     async syncSchema(definition: any) {
+        return this.syncMongoSchema(definition);
+    }
+
+    private async syncMongoSchema(definition: any, provisioning = false) {
         const schema = this.normalizeRuntimeSchema(definition?._schema ?? {});
         const translated = this.translateSchema(schema);
         const signature = this.indexSignature(translated._indexes.map(index => ({ key: index.keys, ...index.options })));
@@ -262,6 +277,13 @@ export class MongoEntityProvider implements EntityProvider {
             throw this.providerError("E_ENTITY_MONGO_SCHEMA_MISMATCH", "Mongo index or connection metadata requires an explicit migration");
         }
         const connection = await MongoConnections.connect(connectionName);
+        const policy = MongoConnections.getAtomicPolicy(connectionName);
+        if (!policy && await connection.db!.collection(MONGO_ATOMIC_META).findOne({ _id: "store" } as any)) throw mongoAtomicError();
+        const atomic = policy && !provisioning ? await readMongoAtomicState(connection, policy, mongoAtomicScope(this._physical_identity)) : undefined;
+        const schemaHash = localUnitHash({ _schema: schema, _append_only: definition?._storage?._append_only === true });
+        if (atomic && !atomic._manifest.some(e => e._identity === this._physical_identity._physical_identity &&
+            e._collection === this._collection_name && e._schema_sha256 === schemaHash)) throw localUnitError("E_ENTITY_LOCAL_UNIT_SCHEMA");
+        if (this._atomic && (!atomic || atomic._inventory_sha256 !== this._atomic._inventory_sha256)) throw localUnitError("E_ENTITY_LOCAL_UNIT_SCHEMA");
         const object =
             new XDBObject({
                 _name:
@@ -286,6 +308,7 @@ export class MongoEntityProvider implements EntityProvider {
         const db = connection.db!;
         let created = false;
         if (!await db.listCollections({ name: this._collection_name }, { nameOnly: true }).next()) {
+            if (atomic) throw localUnitError("E_ENTITY_LOCAL_UNIT_SCHEMA");
             try { await db.createCollection(this._collection_name); created = true; }
             catch (error: any) { if (error?.code !== 48) throw this.normalizeMongoError(error); }
         }
@@ -306,6 +329,186 @@ export class MongoEntityProvider implements EntityProvider {
         this._connection_name = connectionName;
         this._index_signature = signature;
         this._xdb_object = object;
+        this._connection = connection;
+        this._atomic = atomic;
+        this._disposed = false;
+        if (atomic) await this.verifyAtomicManifest();
+    }
+
+    /** Explicit fresh-store bootstrap only. No command or automatic init calls this. */
+    static async initializeAtomicStore(options: readonly MongoEntityProviderOptions[]) {
+        if (!options.length) throw localUnitError("E_ENTITY_LOCAL_UNIT_STORAGE");
+        const providers = options.map(o => new MongoEntityProvider(o));
+        const first = providers[0], name = first.resolveConnectionName(first._definition);
+        const connection = await MongoConnections.connect(name), policy = MongoConnections.getAtomicPolicy(name);
+        if (!policy || providers.some(p => p.resolveConnectionName(p._definition) !== name)) throw mongoAtomicError();
+        await verifyMongoAtomicConnection(connection, policy);
+        if ((await connection.db!.listCollections({}, { nameOnly: true }).toArray()).length) throw mongoAtomicError("E_ENTITY_MONGO_ATOMIC_STORE");
+        const scopes = new Map<string, MongoAtomicManifest[]>(), physical = new Set<string>();
+        // Validate all identities before any provisioning writes. Partial initialization is never admitted.
+        for (const p of providers) {
+            mongoAtomicScope(p._physical_identity);
+            if (physical.has(p._physical_entity_name)) throw localUnitError();
+            physical.add(p._physical_entity_name);
+        }
+        for (const p of providers) {
+            await p.syncMongoSchema(p._definition, true);
+            const scope = mongoAtomicScope(p._physical_identity), entries = scopes.get(scope) ?? [];
+            entries.push(await p.atomicManifest()); scopes.set(scope, entries);
+        }
+        await connection.db!.createCollection(MONGO_ATOMIC_META, { writeConcern: { w: "majority", j: true } });
+        const meta = connection.db!.collection(MONGO_ATOMIC_META);
+        for (const [scope, entries] of scopes) {
+            entries.sort((a, b) => a._identity < b._identity ? -1 : a._identity > b._identity ? 1 : 0);
+            await meta.insertOne({ _id: scope, _store_id: policy._store_id, _manifest: entries,
+                _inventory_sha256: localUnitHash(entries), _lock_token: randomUUID() } as any, { writeConcern: { w: "majority", j: true } });
+        }
+        // Publication last: incomplete provisioning has no valid store record.
+        await meta.insertOne({ _id: "store", _store_id: policy._store_id, _version: 1,
+            _database: policy._database, _replica_set: policy._replica_set } as any, { writeConcern: { w: "majority", j: true } });
+    }
+
+    private async atomicManifest(): Promise<MongoAtomicManifest> {
+        const info = await this._connection!.db!.listCollections({ name: this._collection_name }, { nameOnly: false }).next();
+        if (!info?.info?.uuid) throw localUnitError("E_ENTITY_LOCAL_UNIT_SCHEMA");
+        const indexes = await this._connection!.db!.collection(this._collection_name).listIndexes().toArray();
+        return { _identity: this._physical_identity._physical_identity, _collection: this._collection_name,
+            _schema_sha256: localUnitHash({ _schema: this._schema, _append_only: this._definition?._storage?._append_only === true }),
+            _indexes: this.indexSignature(indexes), _uuid: String(info.info.uuid) };
+    }
+
+    private assertAtomicLive() {
+        if (!this._atomic || this._disposed || this._connection !== this._atomic._connection ||
+            MongoConnections.getConnection(this._connection_name) !== this._connection ||
+            MongoConnections.getAtomicPolicy(this._connection_name) !== this._atomic._policy) throw localUnitError("E_ENTITY_LOCAL_UNIT_STORAGE");
+        assertMongoAtomicConnection(this._connection, this._atomic._policy);
+    }
+
+    private async verifyAtomicManifest() {
+        this.assertAtomicLive();
+        const expected = this._atomic!._manifest.find(e => e._identity === this._physical_identity._physical_identity);
+        if (!expected || localUnitCanonical(await this.atomicManifest()) !== localUnitCanonical(expected)) throw localUnitError("E_ENTITY_LOCAL_UNIT_SCHEMA");
+    }
+
+    private async mutation<T>(action: (session?: ClientSession) => Promise<T>): Promise<T> {
+        if (this._disposed || !this._connection || this._connection.readyState !== 1) throw localUnitError("E_ENTITY_LOCAL_UNIT_STORAGE");
+        if (this._atomic) {
+            await this.verifyAtomicManifest();
+            return executeMongoAtomic(this._atomic, action, () => this.assertAtomicLive());
+        }
+        // A second alias/local opt-out cannot bypass a published atomic store.
+        if (await this._connection.db!.collection(MONGO_ATOMIC_META).findOne({ _id: "store" } as any)) throw mongoAtomicError();
+        return action();
+    }
+
+    private async prepareAtomicValues(input: Record<string, any>, update: boolean, hashPolicy?: string) {
+        const data = this.prepareInput(input, update);
+        for (const [key, field] of Object.entries(this._schema)) {
+            if (this.fieldType(field) !== "hash") continue;
+            if (!hashPolicy) throw localUnitError("E_ENTITY_LOCAL_UNIT_SCHEMA");
+            if (update && Object.hasOwn(input, key)) throw localUnitError("E_ENTITY_LOCAL_UNIT_HASH_MUTATION");
+            if (!update && Object.hasOwn(input, key)) {
+                assertEntityLocalUnitHashCreateInput("create-and-preserve-v1", input[key]);
+                data[key] = await bcrypt.hash(input[key], 10);
+            } else if (!update && (field._required || Object.hasOwn(field, "_default"))) throw localUnitError("E_ENTITY_LOCAL_UNIT_HASH_INPUT");
+        }
+        const doc = new this._xdb_object._model(data);
+        await doc.validate(Object.keys(data));
+        const values = JSON.parse(JSON.stringify(Object.fromEntries(Object.keys(data).map(key => [key, doc.get(key)]))));
+        for (const key of Object.keys(input)) {
+            if (this.fieldType(this._schema[key]) !== "hash" && localUnitCanonical(values[key]) !== localUnitCanonical(input[key])) throw localUnitError("E_ENTITY_LOCAL_UNIT_SCHEMA");
+        }
+        return values;
+    }
+
+    private async mongoRecord(record: Record<string, any>) {
+        const doc = new this._xdb_object._model(record);
+        await doc.validate();
+        return Object.fromEntries(Object.keys(record).map(key => [key, doc.get(key)]));
+    }
+
+    static localUnitCreateDefaults(provider: MongoEntityProvider, input: Record<string, unknown>): Record<string, unknown> {
+        return Object.fromEntries(Object.entries(provider._schema).filter(([key, field]) => !Object.hasOwn(input, key) &&
+            !["_created_at", "_updated_at"].includes(key) && Object.hasOwn(field, "_default"))
+            .map(([key, field]) => [key, JSON.parse(JSON.stringify(new provider._xdb_object._model({ [key]: field._default }).get(key)))]));
+    }
+
+    private static localUnitState(providers: ReadonlyMap<string, MongoEntityProvider>) {
+        const list = [...providers.values()], first = list[0];
+        if (!first?._atomic) throw mongoAtomicError();
+        for (const p of list) { p.assertAtomicLive(); sameMongoAtomicState(first._atomic, p._atomic!); }
+        return { list, state: first._atomic };
+    }
+
+    static localUnitOwnership(o: LocalUnitExecution) {
+        if (o._owner_context !== undefined) throw localUnitError("E_ENTITY_LOCAL_UNIT_FENCED");
+        return { _mode: "unfenced" as const };
+    }
+
+    static async verifyLocalUnit(providers: ReadonlyMap<string, MongoEntityProvider>, o: LocalUnitExecution) {
+        const { state } = this.localUnitState(providers);
+        await this.commitLocalUnit(providers, { _unit_id: randomUUID(), _records: [{ _entity: providers.keys().next().value!, _id: randomUUID() }] }, { ...o, _fault: undefined });
+        return { _kind: "mongo-store-v1" as const, _id: state._policy._store_id, _schema_version: 1, _inventory_sha256: state._inventory_sha256 };
+    }
+
+    static async commitLocalUnit(providers: ReadonlyMap<string, MongoEntityProvider>, raw: EntityLocalUnit, o: LocalUnitExecution): Promise<LocalUnitResult> {
+        const unit = validateLocalUnit(raw, o._limits), ownership = this.localUnitOwnership(o);
+        const { list, state } = this.localUnitState(providers), hash = resolveLocalUnitHashPolicy(o._hash_policy);
+        if (!o._strict_final_checks) throw localUnitError("E_ENTITY_LOCAL_UNIT_DURABILITY");
+        assertLocalUnitPhysicalTargets(unit, new Map([...providers].map(([n, p]) => [n, p._physical_identity._physical_identity])));
+        const pins = list.map(p => localUnitHash(p._definition));
+        const revalidate = () => { o._revalidate(); this.localUnitState(providers);
+            if (list.some((p, i) => localUnitHash(p._definition) !== pins[i])) throw localUnitError("E_ENTITY_LOCAL_UNIT_SCHEMA"); };
+        const values: (Record<string, any> | undefined)[] = [];
+        for (const op of unit._records) {
+            const p = providers.get(op._entity)!;
+            const input = op._create ?? op._update;
+            if (op._update && p._definition?._storage?._append_only === true) throw localUnitError("E_ENTITY_APPEND_ONLY");
+            if (input && Object.keys(input).some(k => ["_created_at", "_updated_at"].includes(k))) throw localUnitError();
+            values.push(input ? await p.prepareAtomicValues(input, !!op._update, hash?._policy) : undefined);
+        }
+        validateLocalUnit({ ...unit, _records: unit._records.map((op, i) => values[i] ?
+            { ...op, ...(op._create ? { _create: values[i] } : { _update: values[i] }) } : op) }, o._limits);
+        revalidate(); o._fault?.("after_prepare");
+        for (const p of list) await p.verifyAtomicManifest();
+        let rows: any[] = [];
+        const check = () => {
+            revalidate(); const now = o._clock();
+            if (!Number.isSafeInteger(now) || now < 0 || now > 8640000000000000) throw localUnitError();
+            if (unit._valid_until !== undefined && now >= unit._valid_until) throw localUnitError("E_ENTITY_LOCAL_UNIT_EXPIRED");
+            if (unit._lease) {
+                const lease = unit._lease, row = rows[unit._records.findIndex(op => op._entity === lease._entity && op._id === lease._id)];
+                if (!row || row._state !== "claimed" || row._owner_id !== lease._owner_id || row._owner_epoch !== lease._owner_epoch ||
+                    row._version !== lease._version || !Number.isSafeInteger(row._lease_expires_at) || row._lease_expires_at <= now) throw localUnitError("E_ENTITY_LOCAL_UNIT_FENCED");
+            }
+            return now;
+        };
+        return executeMongoAtomic(state, async session => {
+            for (const op of unit._records) {
+                const p = providers.get(op._entity)!;
+                const raw = await p._connection!.db!.collection(p._collection_name).findOne({ _id: op._id } as any, { session });
+                const row = raw ? p.normalizeRawRecord(raw) : null;
+                if (Object.hasOwn(op, "_expect") && localUnitCanonical(row) !== localUnitCanonical(op._expect)) throw localUnitError("E_ENTITY_LOCAL_UNIT_CONFLICT");
+                rows.push(row);
+            }
+            const stamp = new Date(check()).toISOString(); o._fault?.("after_guards");
+            const records: LocalUnitResult["_records"] = [], changed: LocalUnitResult["_changed"] = [];
+            for (const [i, op] of unit._records.entries()) {
+                const p = providers.get(op._entity)!, value = values[i];
+                if (!value) { records.push({ _entity: op._entity, _record: rows[i] }); continue; }
+                const record = op._create ? { ...value, _created_at: stamp, _updated_at: stamp } : { ...rows[i], ...value, _updated_at: stamp };
+                const collection = p._connection!.db!.collection(p._collection_name), native = await p.mongoRecord(record);
+                if (op._create) await collection.insertOne(native as any, { session });
+                else if ((await collection.replaceOne({ _id: op._id } as any, native, { session })).matchedCount !== 1) throw localUnitError("E_ENTITY_LOCAL_UNIT_CONFLICT");
+                const actual = p.normalizeRawRecord(await collection.findOne({ _id: op._id } as any, { session }));
+                if (localUnitCanonical(actual) !== localUnitCanonical(record)) throw localUnitError("E_ENTITY_LOCAL_UNIT_SCHEMA");
+                records.push({ _entity: op._entity, _record: actual });
+                changed.push({ _entity: op._entity, _record: actual, _event: op._create ? "xdb:create" : "xdb:update" });
+                o._fault?.(`after_write_${changed.length}`);
+            }
+            if (Buffer.byteLength(localUnitCanonical(records)) > o._limits._bytes) throw localUnitError();
+            return { _records: records, _changed: changed, _durability: { ...MONGO_ATOMIC_DURABILITY }, _ownership: ownership };
+        }, () => { o._fault?.("before_commit"); check(); });
     }
 
     private indexSignature(indexes: any[]) {
@@ -549,17 +752,20 @@ export class MongoEntityProvider implements EntityProvider {
             input._id = _xu.guid();
         }
 
+        if (this._atomic) await this.hashAtomicMutation(input);
+
         try {
             return this.normalizeRawRecord(
-                await this._xdb_object.addRaw(
+                await this.mutation(session => this._xdb_object.addRaw(
                     input,
                     {
                         _preserve_id:
                             true,
                         _no_ignore:
-                            true
+                            true,
+                        ...(session ? { _session: session, _hash: false } : {})
                     }
-                )
+                ))
             );
         } catch (err) {
             throw this.normalizeMongoError(err);
@@ -575,7 +781,8 @@ export class MongoEntityProvider implements EntityProvider {
                 },
                 {
                     _no_ignore:
-                        true
+                        true,
+                    ...(this._atomic ? { _lean: true } : {})
                 }
             )
         );
@@ -607,7 +814,8 @@ export class MongoEntityProvider implements EntityProvider {
                         _sort:
                             sort,
                         _no_ignore:
-                            true
+                            true,
+                        ...(this._atomic ? { _lean: true } : {})
                     }
                 )
             );
@@ -647,12 +855,14 @@ export class MongoEntityProvider implements EntityProvider {
     }
 
     async update(filter: any, updates: any) {
+        if (this._atomic && this._definition?._storage?._append_only === true) throw localUnitError("E_ENTITY_APPEND_ONLY");
         const translated = this.translateFilter(filter, true);
         const prepared = this.prepareInput(updates, true);
         prepared._updated_at = new Date().toISOString();
+        if (this._atomic) await this.hashAtomicMutation(prepared);
         try {
-            const result = await this._xdb_object.updateManyRaw(translated, prepared,
-                { _no_ignore: true, _run_validators: true });
+            const result = await this.mutation(session => this._xdb_object.updateManyRaw(translated, prepared,
+                { _no_ignore: true, _run_validators: true, ...(session ? { _session: session, _hash: false } : {}) }));
 
             return {
                 ...result,
@@ -665,9 +875,16 @@ export class MongoEntityProvider implements EntityProvider {
     }
 
     async delete(filter: any) {
-        return await this._xdb_object.deleteManyRaw(
-            this.translateFilter(filter, true)
-        );
+        if (this._atomic && this._definition?._storage?._append_only === true) throw localUnitError("E_ENTITY_APPEND_ONLY");
+        const translated = this.translateFilter(filter, true);
+        return this.mutation(session => this._xdb_object.deleteManyRaw(translated, session ? { _session: session } : {}));
+    }
+
+    private async hashAtomicMutation(input: Record<string, any>) {
+        for (const [key, field] of Object.entries(this._schema)) if (this.fieldType(field) === "hash" && Object.hasOwn(input, key)) {
+            try { input[key] = await bcrypt.hash(input[key], 10); }
+            catch { throw localUnitError("E_ENTITY_LOCAL_UNIT_HASH_INPUT"); }
+        }
     }
 
     getSchema() {
@@ -806,8 +1023,13 @@ export class MongoEntityProvider implements EntityProvider {
             },
             {
                 _name: "operation-atomic-writes",
-                _supported: false,
-                _reason: "Mongo multi-record writes do not expose an operation-level atomicity guarantee."
+                _supported: !!this._atomic && !this._disposed,
+                _reason: "Requires a verified, explicitly provisioned replica-set atomic store."
+            },
+            {
+                _name: "app-local-atomic-unit",
+                _supported: !!this._atomic && !this._disposed,
+                _description: "Trusted bounded EntityManager units; majority-journaled, explicitly unfenced."
             },
             {
                 _name: "persistent-storage",
@@ -850,8 +1072,8 @@ export class MongoEntityProvider implements EntityProvider {
             },
             {
                 _name: "runtime-entity-handle",
-                _supported: true,
-                _description: "Expose the wrapped XDBObject for internal diagnostics."
+                _supported: !this._atomic,
+                _description: "Legacy diagnostics only; atomic stores never expose an unfenced raw mutation handle."
             },
             {
                 _name: "physical-unregister",
@@ -913,10 +1135,16 @@ export class MongoEntityProvider implements EntityProvider {
     }
 
     async dispose(): Promise<EntityProviderDisposeResult> {
+        this._disposed = true;
         return {
             _disposed: true,
             _physical_unregistered: false,
             _xdb_unregistered: false
         };
     }
+}
+
+/** Trusted fresh-store provisioning. Never exposed as a module/transport operation. */
+export async function initializeMongoAtomicStore(options: readonly MongoEntityProviderOptions[]): Promise<void> {
+    await MongoEntityProvider.initializeAtomicStore(options);
 }

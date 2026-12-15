@@ -303,7 +303,7 @@ export class XEntityManager extends XModule {
         }
         const providers = new Map([...entries].map(([name, entry]) => [name, entry._stored._provider]));
         const backend = resolveNativeLocalUnitBackend(providers);
-        if (backend._backend === "postgresql" && !durability) throw localUnitError("E_ENTITY_LOCAL_UNIT_DURABILITY");
+        if (backend._backend !== "sqlite" && !durability) throw localUnitError("E_ENTITY_LOCAL_UNIT_DURABILITY");
         const revalidate = () => {
             for (const [name, entry] of entries) {
                 const current = this.getStoredEntity({ _env: binding._env, _app_id: binding._app_id, _entity: name });
@@ -323,7 +323,8 @@ export class XEntityManager extends XModule {
                 _physical_identity: e._stored._physical_identity._physical_identity, _definition_sha256: e._schema_hash }))
                 .sort((a, b) => a._entity < b._entity ? -1 : a._entity > b._entity ? 1 : 0)),
             _capacity: capacity, _hash_policy: hash?._policy ?? null, _semantics: "serializable-exact-record-v1",
-            _durability_profile: backend._backend === "sqlite" ? "sqlite-wal-full-v1" : "postgresql-local-durable-v1",
+            _durability_profile: backend._backend === "sqlite" ? "sqlite-wal-full-v1" :
+                backend._backend === "mongo" ? "mongo-majority-journaled-v1" : "postgresql-local-durable-v1",
             _ownership: backend.ownership(execution)
         }) : undefined;
         const key = randomUUID();
@@ -363,7 +364,7 @@ export class XEntityManager extends XModule {
             confirmedWithNewContract = !!owned._durability;
             if (owned._durability) {
                 const expected = owned._backend._backend === "sqlite" ? { _journal_mode: "wal", _synchronous: 2, _foreign_keys: 1 }
-                    : { _backend: "postgresql", _profile: "postgresql-local-durable-v1" };
+                    : { _backend: owned._backend._backend, _profile: owned._backend._backend === "mongo" ? "mongo-majority-journaled-v1" : "postgresql-local-durable-v1" };
                 if (localUnitCanonical(result._durability) !== localUnitCanonical(expected) ||
                     localUnitCanonical(result._ownership ?? { _mode: "unfenced" }) !== localUnitCanonical(owned._durability._ownership) ||
                     result._records.length !== unit._records.length) throw localUnitError("E_ENTITY_LOCAL_UNIT_RESULT_UNCERTAIN");

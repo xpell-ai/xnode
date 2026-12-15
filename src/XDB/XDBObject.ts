@@ -7,7 +7,7 @@
  */
 
 import mongoose from "mongoose";
-import type { Connection, IndexDefinition, IndexOptions } from "mongoose";
+import type { Connection, ClientSession, IndexDefinition, IndexOptions } from "mongoose";
 import bcrypt from "bcryptjs";
 
 import { XObject, _xlog, type XObjectData, XResponse} from "@xpell/core";
@@ -18,6 +18,10 @@ const BCRYPT_SALT_OR_ROUNDS = 10;
 type XIndex = { keys: IndexDefinition; options?: IndexOptions };
 
 export type XDBObjectRawFindOptions = {
+  /** Native provider authority only; never accepted from a command. */
+  _session?: ClientSession;
+  /** Managed providers may require stored values without hydration defaults. */
+  _lean?: boolean;
   _skip?: number;
   _limit?: number;
   _sort?: any;
@@ -25,6 +29,7 @@ export type XDBObjectRawFindOptions = {
 };
 
 export type XDBObjectRawWriteOptions = {
+  _session?: ClientSession;
   _hash?: boolean;
   _no_ignore?: boolean;
   /** Opt-in update validation; legacy callers retain Mongoose defaults. */
@@ -419,6 +424,8 @@ export class XDBObject extends XObject {
   protected applyFindOptions(query: any, options: XDBObjectRawFindOptions = {}) {
     let out =
       query;
+    if (options._session) out = out.session(options._session);
+    if (options._lean) out = out.lean();
 
     if (
       options._sort &&
@@ -482,7 +489,7 @@ export class XDBObject extends XObject {
     );
 
     const mongoObj =
-      await dbModel.save();
+      await (options._session ? dbModel.save({ session: options._session }) : dbModel.save());
 
     return this.normalizeRecord(
       mongoObj,
@@ -518,14 +525,14 @@ export class XDBObject extends XObject {
 
   async findOneRaw(
     filter: any,
-    options: Pick<XDBObjectRawFindOptions, "_no_ignore"> = {}
+    options: Pick<XDBObjectRawFindOptions, "_no_ignore" | "_session" | "_lean"> = {}
   ) {
     const fout =
       await this.fixFields(filter ?? {});
 
     const dbOut =
       await this.execModelQuery<any>(
-        this.getModel().findOne(fout)
+        this.applyFindOptions(this.getModel().findOne(fout), options)
       );
 
     return dbOut == null
@@ -536,13 +543,13 @@ export class XDBObject extends XObject {
       );
   }
 
-  async countRaw(filter: any = {}) {
+  async countRaw(filter: any = {}, options: Pick<XDBObjectRawFindOptions, "_session"> = {}) {
     const fout =
       await this.fixFields(filter ?? {});
 
     const count =
       await this.execModelQuery<number>(
-        this.getModel().countDocuments(fout)
+        this.applyFindOptions(this.getModel().countDocuments(fout), options)
       );
 
     return Number(count ?? 0);
@@ -571,6 +578,7 @@ export class XDBObject extends XObject {
             {
               new: true,
               upsert: options._upsert ?? false,
+              ...(options._session ? { session: options._session } : {}),
               ...(options._run_validators !== undefined ? { runValidators: options._run_validators } : {})
             }
           )
@@ -599,9 +607,11 @@ export class XDBObject extends XObject {
       );
 
     const model = this.getModel();
-    const query = options._run_validators === undefined
+    const query = options._run_validators === undefined && !options._session
       ? model.updateMany(fout, uout)
-      : model.updateMany(fout, uout, { runValidators: options._run_validators });
+      : model.updateMany(fout, uout, {
+        ...(options._run_validators !== undefined ? { runValidators: options._run_validators } : {}),
+        ...(options._session ? { session: options._session } : {}) });
     const result = await this.execModelQuery<any>(query);
 
     return {
@@ -620,13 +630,13 @@ export class XDBObject extends XObject {
     };
   }
 
-  async deleteManyRaw(filter: any) {
+  async deleteManyRaw(filter: any, options: Pick<XDBObjectRawWriteOptions, "_session"> = {}) {
     const fout =
       await this.fixFields(filter ?? {});
 
     const result =
       await this.execModelQuery<any>(
-        this.getModel().deleteMany(fout)
+        options._session ? this.getModel().deleteMany(fout, { session: options._session }) : this.getModel().deleteMany(fout)
       );
 
     return {

@@ -7,10 +7,13 @@ import XDBObject from '../dist/XDB/XDBObject.js';
 import { MongoEntityProvider } from '../dist/XEntityManager/MongoEntityProvider.js';
 import { MongoConnections } from '../dist/XEntityManager/MongoConnectionManager.js';
 import { resolve_entity_scope_identity } from '../dist/XEntityManager/EntityScope.js';
+import { _xs } from '@xpell/node-core';
+import { resolveNativeLocalUnitBackend } from '../dist/XEntityManager/EntityLocalUnitBackend.js';
+import { ENTITY_LOCAL_UNIT_CAPABILITIES } from '../dist/XEntityManager/EntityLocalUnit.js';
 
 // Explicit opt-in only. Reuses the already-authorized standalone diagnostic DB.
 const enabled = process.env.XNODE_MONGO_NATIVE_TEST === 'yes';
-const uri = 'mongodb://127.0.0.1:27018/xnode_mongo_diti_test?directConnection=true';
+const uri = process.env.XNODE_MONGO_NATIVE_URI ?? 'mongodb://127.0.0.1:27018/xnode_mongo_diti_test?directConnection=true';
 const native = (name, fn) => test(name, { skip: !enabled }, fn);
 let admin;
 if (enabled) {
@@ -29,6 +32,24 @@ const schema = {
   value: { _type: 'Number', _index: true, _min: 0, _max: 10 },
   fixed: { _type: 'String', _immutable: true }, data: { _type: 'Object' }
 };
+
+native('standalone rejects native atomic requests explicitly while retaining CRUD and indexes', async t => {
+  const f = await fixture(t); await f.provider.add({ key: 'standalone' }); const before = await f.snapshot();
+  assert.equal(f.provider.getCapability('operation-atomic-writes')._supported, false);
+  assert.equal(f.provider.getCapability('app-local-atomic-unit')._supported, false);
+  const backend = resolveNativeLocalUnitBackend(new Map([[f.id, f.provider]]));
+  await assert.rejects(backend.verify({ _clock: Date.now, _limits: ENTITY_LOCAL_UNIT_CAPABILITIES._profiles['standard-v1'],
+    _revalidate: () => {}, _strict_final_checks: true }), e => e._code === 'E_ENTITY_MONGO_ATOMIC_UNSUPPORTED');
+  assert.deepEqual(await f.snapshot(), before);
+  const name = `atomic_${randomUUID()}`, original = _xs.getPath.bind(_xs), database = admin.db.databaseName;
+  _xs.getPath = (path, fallback) => path === `entity_providers.mongo.${name}` ? { _uri: uri, _db_name: database,
+    _transactions: { _store_id: randomUUID(), _replica_set: 'unsupported_standalone', _database: database, _timeout_ms: 5000 } } : original(path, fallback);
+  const collections = (await admin.db.listCollections({}, { nameOnly: true }).toArray()).map(c => c.name).sort();
+  try { await assert.rejects(MongoEntityProvider.initializeAtomicStore([{ _definition: { ...f.definition, _storage: { ...f.definition._storage, _mongo: { _connection: name } } },
+    _physical_identity: f.physical }]), e => e._code === 'E_ENTITY_MONGO_ATOMIC_UNSUPPORTED'); }
+  finally { _xs.getPath = original; }
+  assert.deepEqual((await admin.db.listCollections({}, { nameOnly: true }).toArray()).map(c => c.name).sort(), collections);
+});
 async function fixture(t, fields = schema, initialize = true) {
   const id = `mongo_${randomUUID()}`;
   const physical = resolve_entity_scope_identity({ _app_id: 'mongo-regression', _env: 'test', _entity_id: id,
