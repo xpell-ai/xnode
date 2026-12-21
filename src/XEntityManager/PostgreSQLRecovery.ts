@@ -68,15 +68,15 @@ export async function recoveryState(client: SQL, schema: string, storeId: string
         i.lifecycle === "retired" && (!a.source_anchor || !/^[1-9]\d*$/.test(a.retirement_epoch))) throw pgError("RESTORE_ADMISSION");
     return { instance:i as {store_id:string;incarnation:string;lifecycle:string;origin:string|null}, admission:a, origin };
 }
-export function physicalEndpoint(c: PostgreSQLConnectionOptions) {
-    const config=poolConfiguration(c),u=new URL(config.connectionString!);
+export function physicalEndpoint(c: PostgreSQLConnectionOptions, config = poolConfiguration(c)) {
+    const u=new URL(config.connectionString!);
     return canonicalJSON([u.hostname,u.port||"5432",c._database,c._schema,c._tls._mode,digest(canonicalJSON(config.ssl))]);
 }
-export async function physicalTarget(client: SQL, c: PostgreSQLConnectionOptions) {
+export async function physicalTarget(client: SQL, c: PostgreSQLConnectionOptions, endpoint: string) {
     const state=await recoveryState(client,c._schema,c._expected_store_id);
     const rows=(await client.query(`SELECT d.oid::text AS db,n.oid::text AS schema FROM pg_database d JOIN pg_namespace n ON n.nspname=$1 WHERE d.datname=current_database()`,[c._schema])).rows;
     if(rows.length!==1)throw pgError("RESTORE_ADMISSION");
-    return {_endpoint:physicalEndpoint(c),_database_oid:rows[0].db as string,_schema_oid:rows[0].schema as string,
+    return {_endpoint:endpoint,_database_oid:rows[0].db as string,_schema_oid:rows[0].schema as string,
         _store_id:c._expected_store_id,_inventory_sha256:c._expected_inventory_sha256,_incarnation:state.instance.incarnation};
 }
 
