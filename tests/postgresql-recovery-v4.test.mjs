@@ -5,7 +5,8 @@ import path from 'node:path';
 import os from 'node:os';
 import {Writable} from 'node:stream';
 import {createHash,randomUUID} from 'node:crypto';
-import {fork} from 'node:child_process';
+import {execFileSync,fork} from 'node:child_process';
+import {setTimeout as delay} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
 import {Client} from 'pg';
 import {ownerFixture} from './postgresql-owner-fixture.mjs';
@@ -19,11 +20,16 @@ import {migratePostgreSQLStore,provisionPostgreSQLBackupRole,provisionPostgreSQL
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const tool=async name=>{const p=path.join(process.env.XPELL_PG_TEST_BIN,name);return {_path:p,_sha256:sha(await fs.readFile(p))};};
 async function scratch(t,bytes){const root=await fs.mkdtemp(path.join(os.tmpdir(),'issue75-v4-'));await fs.chmod(root,0o700);const f=await fs.open(path.join(root,'plain'),'wx+',0o600);await fs.unlink(path.join(root,'plain'));await f.writeFile(bytes);await f.sync();t.after(async()=>{await f.close();await fs.rmdir(root);});return f;}
-async function source(t){
- const f=await ownerFixture(t,{version:4,backup:true});
+async function source(t,tls){
+ const f=await ownerFixture(t,{version:4,backup:true,connection:tls?{_tls:tls}:undefined});
  await provisionPostgreSQLBackupRole({...f.maintenance,_backup_role:f.backupRole,_authorize_backup_role:true});
  await provisionPostgreSQLVerificationRole({...f.maintenance,_verification_role:f.verificationRole,_authorize_verification_role:true});
- const bound=await f.bind(),id=randomUUID();assert.equal((await bound.commit({_unit_id:randomUUID(),_records:[{_entity:'effects',_id:id,_expect:null,_create:{_id:id,key:id,amount:17}}]}))._ok,true);
+ const bound=await f.bind(),id=randomUUID(), receiptId=randomUUID();
+ const records=[{_entity:'effects',_id:id,_expect:null,_create:{_id:id,key:id,amount:17}}];
+ if(tls) {
+  records.push({_entity:'receipts',_id:receiptId,_expect:null,_create:{_id:receiptId,key:receiptId,amount:17,payload:{effect:id}}});
+ }
+ assert.equal((await bound.commit({_unit_id:randomUUID(),_records:records}))._ok,true);
  const pause=await f.owner.quiesce(),anchor=await inspectPostgreSQLSource({_connection:f.maintenance._connection,_owner:f.owner,_pause:pause});
  const chunks=[];await dumpPostgreSQLStore({_connection:{...f.maintenance._connection,_connection_string_env:f.backupEnv},_owner:f.owner,_pause:pause,_tool:await tool('pg_dump'),_output:new Writable({write(b,e,done){chunks.push(Buffer.from(b));done();}})});
  const bytes=Buffer.concat(chunks),archive=await scratch(t,bytes),origin={_source:anchor,_backup_id:randomUUID(),_archive_sha256:sha(bytes)};
@@ -31,8 +37,8 @@ async function source(t){
  const maintenance={...authority,_connection:f.maintenance._connection};
  return {...f,pause,anchor,archive,origin,authority,sourceMaintenance:maintenance,retire:()=>retirePostgreSQLSource({...maintenance,_source:anchor,_origin:origin,_owner:f.owner,_pause:pause,_authorize_source_retirement:true})};
 }
-async function target(t,s,origin=s.origin){
- const f=await fixture(t,s.definitions,{uninitialized:true,nativeOwnerRole:true,nativeBackupRole:true,connection:{_expected_schema_version:4,_expected_store_id:s.anchor._store_id}});
+async function target(t,s,origin=s.origin,tls){
+ const f=await fixture(t,s.definitions,{uninitialized:true,nativeOwnerRole:true,nativeBackupRole:true,connection:{_expected_schema_version:4,_expected_store_id:s.anchor._store_id,...(tls?{_tls:tls}:{})}});
  const receipt=await restorePostgreSQLStore({_connection:f.maintenance._connection,_tool:await tool('pg_restore'),_archive:s.archive,_archive_sha256:origin._archive_sha256,_authorize_empty_target:true});
  await provisionPostgreSQLRestoredRoles({...f.maintenance,_restore:receipt,_owner_role:f.leaseRole,_backup_role:f.backupRole,_origin:origin,_authorize_restored_roles:true});
  const config=structuredClone(f.runtimeOptions),runtime=f.runtime(config);
@@ -41,9 +47,9 @@ async function target(t,s,origin=s.origin){
  const selection={...s.sourceMaintenance,_source:s.anchor,_target_connection:f.connection,_target_owner:owner,_target_pause:pause,_verification_authority:s.authority,_authorize_target_selection:true};
  return {...f,config,owner,pause,selection};
 }
-async function actor(t,f,s,changes={}){
+async function actor(t,f,s,changes={},effect){
  const options={_app_id:'pg73',_env:'test',_connection:'primary',_owner_connection_string_env:f.leaseEnv,_restore_source:s.authority,_entities:s.options._entities,...changes};
- const child=fork(fileURLToPath(new URL('./postgresql-recovery-v4-worker.mjs',import.meta.url)),[],{env:{...process.env,XPELL_PG75_ACTOR:JSON.stringify({config:f.config,options,definitions:s.definitions})},stdio:['ignore','pipe','pipe','ipc']});
+ const child=fork(fileURLToPath(new URL('./postgresql-recovery-v4-worker.mjs',import.meta.url)),[],{env:{...process.env,XPELL_PG75_ACTOR:JSON.stringify({config:f.config,options,definitions:s.definitions,effect})},stdio:['ignore','pipe','pipe','ipc']});
  t.after(()=>{if(child.exitCode===null&&child.signalCode===null)child.kill('SIGKILL');});let r,logs='';child.stdout.on('data',b=>logs+=b);child.stderr.on('data',b=>logs+=b);child.on('message',m=>r=m);const timer=setTimeout(()=>child.kill('SIGKILL'),30000);const code=await new Promise(resolve=>child.once('exit',resolve));clearTimeout(timer);assert.equal(code,0,logs);assert.ok(r);return r;
 }
 test('v4 migration preserves immutable v1-v3 checksums and quiesces an existing owner; precommit failure rolls back',async t=>{
@@ -186,4 +192,143 @@ test('v4 retirement pins the approved backup before selection and independently 
   }
  }
  assert.equal((await actor(t,current,s)).ok,true);
+});
+
+test('v4 pinned TLS renewal preserves legacy retirement and target selection across restarts',
+ {skip:process.env.XPELL_PG_TEST_TLS_RENEWAL !== '1' && 'Requires the isolated TLS renewal fixture'}, async t => {
+ const bootstrap=await fixture(t), admin=bootstrap.admin;
+ const cluster=process.env.XPELL_PG_TEST_CLUSTER;
+ assert.ok(cluster.includes('issue-76-'), 'Renewal requires a verified v4 qualification fixture');
+ const certDir=path.join(path.dirname(cluster),'certs');
+ const serverCert=path.join(certDir,'server.pem'), serverKey=path.join(certDir,'server.key');
+ assert.equal((await admin.query('SHOW ssl_cert_file')).rows[0].ssl_cert_file,serverCert);
+ assert.equal((await admin.query('SHOW ssl_key_file')).rows[0].ssl_key_file,serverKey);
+ const initialCert=await fs.readFile(serverCert), initialKey=await fs.readFile(serverKey);
+ const temporary=await fs.mkdtemp(path.join(certDir,'renewal-'));
+ const original=path.join(temporary,'original.pem'), first=path.join(temporary,'first.pem');
+ const second=path.join(temporary,'second.pem'), wrongName=path.join(temporary,'wrong-name.pem');
+ const differentKey=path.join(temporary,'different-key.pem'), unrelatedKey=path.join(temporary,'different.key');
+ const extension=path.join(temporary,'ext.cnf'), csr=path.join(temporary,'request.csr');
+ const mode=_ca_file=>({_mode:'verify',_ca_file});
+ const live=async (connection,ca)=>{
+  const client=new Client({connectionString:process.env[connection._connection_string_env],
+   ssl:{ca:await fs.readFile(ca,'utf8'),rejectUnauthorized:true},connectionTimeoutMillis:2000});
+  try { await client.connect(); return (await client.query('SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()')).rows[0].ssl; }
+  finally { await client.end(); }
+ };
+ async function install(cert,key=initialKey) {
+  for(const [file,bytes] of [[serverKey,key],[serverCert,cert]]) {
+   await fs.writeFile(file+'.next',bytes,{mode:0o600});
+   await fs.rename(file+'.next',file);
+  }
+  const read=async()=>String((await admin.query('SELECT pg_conf_load_time()::text AS loaded')).rows[0].loaded);
+  const before=await read();
+  assert.equal((await admin.query('SELECT pg_reload_conf() AS ok')).rows[0].ok,true);
+  for(let i=0;i<100;i++) {
+   await delay(25);
+   if(await read()!==before)return;
+  }
+  assert.fail('Disposable server failed to reload TLS');
+ }
+ t.after(()=>fs.rm(temporary,{force:true,recursive:true}));
+ const generate=async (output,key,host,expiry)=>{
+  await fs.writeFile(extension,'subjectAltName='+host+'\nbasicConstraints=critical,CA:TRUE\n');
+  execFileSync('openssl',['req','-new','-key',key,'-subj','/CN=synthetic-renewal','-out',csr],{stdio:'pipe'});
+  execFileSync('openssl',['x509','-req','-in',csr,'-signkey',key,'-days','5','-extfile',extension,
+   ...(expiry?['-not_after',expiry]:[]),'-out',output],{stdio:'pipe'});
+ };
+ const expires=new Date(Date.now()+30_000);
+ const expiresASN1=expires.toISOString().replace(/[-:T]/g,'').slice(0,14)+'Z';
+ const ip='IP:127.0.0.1';
+ await generate(original,serverKey,ip,expiresASN1);
+ await generate(first,serverKey,ip);
+ await generate(second,serverKey,ip);
+ await generate(wrongName,serverKey,'DNS:wrong.synthetic.invalid');
+ execFileSync('openssl',['genpkey','-algorithm','RSA','-pkeyopt','rsa_keygen_bits:2048','-out',unrelatedKey],{stdio:'pipe'});
+ await generate(differentKey,unrelatedKey,ip);
+ try {
+  await install(await fs.readFile(original));
+  assert.equal(await live(bootstrap.connection,original),true);
+  const s=await source(t,mode(original)), a=await target(t,s,s.origin,mode(original));
+  const stale=await target(t,s,{...s.origin,_backup_id:randomUUID()},mode(original));
+  await s.retire();
+  const proof=await selectPostgreSQLRestoreTarget(a.selection);
+  await admitPostgreSQLRestoredTarget({...a.maintenance,_admission:proof,_authorize_target_admission:true});
+  await a.owner.close(); await stale.owner.close();
+  const sourceAdmin=await s.client('owner'), targetAdmin=await a.client('owner');
+  const rows=async (client,table)=> (await client.query('SELECT to_jsonb(x) AS row FROM xpell73."'+table+'" x ORDER BY 1')).rows;
+  const tables=s.inventory._layouts.map(layout=>layout._table);
+  const evidence=['ep_migrations','ep_restore_admission','ep_store_instance'];
+  const snapshot=async (client,names)=>Promise.all(names.map(name=>rows(client,name)));
+  const sourceEvidence=await snapshot(sourceAdmin,[...tables,...evidence,'ep_fence']);
+  const targetEvidence=await snapshot(targetAdmin,evidence);
+  assert.deepEqual(await snapshot(targetAdmin,tables),sourceEvidence.slice(0,tables.length));
+  // Simulate an outstanding operation created by the admitted target, after
+  // backup and retirement. Restart must preserve its exact data.
+  const pending={amount:Number.MAX_SAFE_INTEGER,payload:{state:'unresolved',held:11}};
+  assert.equal((await actor(t,a,s,{},pending)).ok,true);
+  const targetData=await snapshot(targetAdmin,tables);
+  const withTLS=(f,tls)=>({...f,config:{...f.config,_connections:{primary:{...f.config._connections.primary,_tls:tls}}},
+   connection:{...f.connection,_tls:tls}});
+  const authority=tls=>({...s.authority,_connection:{...s.authority._connection,_tls:tls}});
+  const verify=(tls,sourceTLS=tls,f=a)=>verifyPostgreSQLTargetAdmission({_connection:{...f.connection,_tls:tls},_source_authority:authority(sourceTLS)});
+  const retirement=tls=>verifyPostgreSQLSourceRetirement({...authority(tls),_source:s.anchor});
+  const code=name=>error=>error?._code==='E_ENTITY_POSTGRESQL_'+name;
+
+  await delay(Math.max(0,expires-Date.now()+1000));
+  await assert.rejects(()=>live(s.authority._connection,original),{code:'CERT_HAS_EXPIRED'});
+  await install(await fs.readFile(first));
+  assert.equal(await live(s.authority._connection,first),true);
+  assert.equal(await live(a.connection,first),true);
+  await assert.rejects(()=>retirement(mode(first)),code('SOURCE_RETIREMENT'));
+  assert.deepEqual(await actor(t,withTLS(a,mode(first)),{...s,authority:authority(mode(first))}),
+   {ok:false,code:'E_ENTITY_POSTGRESQL_SOURCE_RETIREMENT'});
+  t.diagnostic('Live source and target TLS verified after renewal. Legacy retirement rejected the updated trust bytes.');
+  if(process.env.XPELL_PG_EXPECT_BASELINE_TLS_FAILURE==='1')return;
+  const renewed=(_ca_file,_previous_ca_file=original)=>({...mode(_ca_file),_previous_ca_file});
+  await retirement(renewed(first));
+  await assert.rejects(()=>verify(mode(first),renewed(first)),code('RESTORE_ADMISSION'));
+  await assert.rejects(()=>retirement(renewed(first,second)),code('SOURCE_RETIREMENT'));
+  const rewritten=path.join(temporary,'rewritten.pem');
+  await fs.writeFile(rewritten,Buffer.concat([await fs.readFile(original),Buffer.from('\n')]));
+  await assert.rejects(()=>retirement(renewed(first,rewritten)),code('SOURCE_RETIREMENT'));
+  await assert.rejects(()=>verify(renewed(first),renewed(first),stale),code('RESTORE_ADMISSION'));
+  await assert.rejects(()=>verifyPostgreSQLTargetAdmission({_connection:withTLS(a,renewed(first)).connection,
+   _source_authority:{...authority(renewed(first)),_connection:{...authority(renewed(first))._connection,_connection_string_env:s.ownerEnv}}}),code('ROLE'));
+  assert.equal((await actor(t,withTLS(s,renewed(first)),{...s,authority:undefined})).ok,false);
+
+  for(const [cert,key,error] of [[second,initialKey,undefined],[wrongName,initialKey,'ERR_TLS_CERT_ALTNAME_INVALID'],
+   [differentKey,await fs.readFile(unrelatedKey),undefined],[original,initialKey,'CERT_HAS_EXPIRED'],[first,initialKey,undefined]]) {
+   await install(await fs.readFile(cert),key);
+   if(error) {
+    await assert.rejects(()=>live(s.authority._connection,cert),{code:error});
+    await assert.rejects(()=>verify(renewed(cert)),code('SOURCE_RETIREMENT'));
+    continue;
+   }
+   assert.equal(await live(s.authority._connection,cert),true);
+   if(cert===differentKey) {
+    await assert.rejects(()=>verify(renewed(cert)),code('SOURCE_RETIREMENT'));
+    continue;
+   }
+   await assert.rejects(()=>verify(renewed(wrongName)),code('SOURCE_RETIREMENT'));
+   const candidate=withTLS(a,renewed(cert)), sVerified={...s,authority:authority(renewed(cert))};
+   await verify(renewed(cert));
+   const owner=await getPostgreSQLRuntime(a.runtime(candidate.config)).acquireStoreOwner(
+    {...s.options,_owner_connection_string_env:a.leaseEnv,_restore_source:sVerified.authority},a.entities.map(e=>e._physical_identity));
+   try { assert.deepEqual(await actor(t,candidate,sVerified),{ok:false,code:'E_ENTITY_POSTGRESQL_OWNER_BUSY'}); }
+   finally { await owner.close(); }
+   assert.equal((await actor(t,candidate,sVerified)).ok,true);
+  }
+  assert.deepEqual(await snapshot(sourceAdmin,[...tables,...evidence,'ep_fence']),sourceEvidence);
+  assert.deepEqual(await snapshot(targetAdmin,evidence),targetEvidence);
+  const after=await snapshot(targetAdmin,tables);
+  for(const [index,table] of tables.entries()) {
+   if(table==='effects') {
+    assert.equal(after[index].length,targetData[index].length+2);
+    for(const row of targetData[index])assert.ok(after[index].some(r=>canonicalJSON(r)===canonicalJSON(row)));
+   } else assert.deepEqual(after[index],targetData[index]);
+  }
+ } finally {
+  await install(initialCert);
+ }
 });
