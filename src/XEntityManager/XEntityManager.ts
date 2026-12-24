@@ -34,7 +34,7 @@ import { localUnitError, localUnitHash, localUnitCanonical, freezeLocalUnitData,
     type EntityLocalUnitDurability, type EntityLocalUnitBinding, type BoundEntityLocalUnit, type EntityLocalUnitCapacity, type EntityLocalUnitHashAcknowledgement } from "./EntityLocalUnit.js";
 import { resolveNativeLocalUnitBackend, validateCommittedLocalUnitResult, type NativeLocalUnitBackend, type LocalUnitExecution } from "./EntityLocalUnitBackend.js";
 import {
-    createEntityProvider,
+    EntityProviderRegistry, createEntityProvider,
     resolveEntityProviderType
 } from "./EntityProviderRegistry.js";
 import {
@@ -249,6 +249,18 @@ export class XEntityManager extends XModule {
         return getPostgreSQLRuntime(this._provider_runtime_context._postgresql).acquireStoreOwner(options, identities);
     }
 
+    /** Trusted disposable host only. Not an operation, placement flag or serialized policy. */
+    async admitPostgreSQLFixture(scope: { _app_id: string; _env: string; _entity: string }, exclude: () => Promise<void>) {
+        const stored = this.getStoredEntity(scope);
+        const key = stored._scope_identity._registry_key;
+        if (typeof exclude !== "function" || this.#binding.has(key) ||
+            !(stored._provider instanceof PostgreSQLEntityProvider) ||
+            stored._app_id !== scope._app_id || stored._env !== scope._env) throw pgError("PLACEMENT");
+        this.#binding.add(key);
+        try { await stored._provider.admitFixtureReader(exclude); }
+        finally { this.#binding.delete(key); }
+    }
+
     async bindHistoricalImport(options: EntityHistoricalImportBinding): Promise<BoundEntityHistoricalImport> {
         const handle = await openEntityHistoricalImport(options), key = randomUUID();
         this._historical_imports.set(key, handle);
@@ -389,12 +401,16 @@ export class XEntityManager extends XModule {
         }
     }
 
+    readonly #registry: EntityProviderRegistry;
+    readonly #binding = new Set<string>();
+
     constructor(opts: any = {}) {
 
         super({
             _name: XEntityManager._name
         });
 
+        this.#registry = opts?._entity_provider_registry ?? new EntityProviderRegistry();
         const work_folder =
             opts?._provider_runtime_context?._work_folder ??
             opts?._work_folder ??
@@ -487,13 +503,13 @@ export class XEntityManager extends XModule {
         return createEntityProvider(
             entity,
             physical_identity,
-            this._provider_runtime_context
+            this._provider_runtime_context, this.#registry
         );
     }
 
     private resolveStorageProvider(entity: any): EntityProviderType {
         return resolveEntityProviderType(
-            entity?._storage?._provider
+            entity?._storage?._provider, this.#registry
         );
     }
 
@@ -588,7 +604,7 @@ export class XEntityManager extends XModule {
             _entity_id:
                 this.readEntityId(params),
             _provider:
-                resolveEntityProviderType(params._storage_provider),
+                resolveEntityProviderType(params._storage_provider, this.#registry),
             _storage_scope:
                 storage_scope
         });
@@ -2198,6 +2214,10 @@ export class XEntityManager extends XModule {
     /* -------------------------------------------------- */
 
     async _register(xcmd: XCommand) {
+        let pending: string | undefined;
+        let initializing: EntityProvider | undefined;
+        this.#registry.seal();
+        const trusted = this.#registry.consume(xcmd);
 
         try {
 
@@ -2241,6 +2261,13 @@ export class XEntityManager extends XModule {
             const existing =
                 this._entities.get(key);
 
+            const extension = physical_identity._provider.startsWith("ext-");
+            if (this.#binding.has(key) || existing?._provider_type.startsWith("ext-") ||
+                (extension && (!trusted || existing || scope_identity._storage_scope !== "app"))) {
+                throw new Error("provider binding denied");
+            }
+            this.#binding.add(key);
+            pending = key;
             if (existing?._provider) {
                 const existing_physical_identity =
                     existing._provider.getPhysicalIdentity();
@@ -2302,8 +2329,11 @@ export class XEntityManager extends XModule {
                     physical_identity
                 );
 
+            if (extension) initializing = provider;
             await provider.init();
-
+            const legacy = await this.resolveLegacyGlobalScopeState(physical_identity);
+            if (extension) this.#registry.validate(provider, physical_identity);
+            const verifiedIdentity = extension ? Object.freeze({ ...physical_identity }) : provider.getPhysicalIdentity();
             this._entities.set(key, {
 
                 _app_id: scope_identity._app_id,
@@ -2316,15 +2346,13 @@ export class XEntityManager extends XModule {
 
                 _provider: provider,
 
-                _physical_identity: provider.getPhysicalIdentity(),
+                _physical_identity: verifiedIdentity,
 
-                _scope_identity: provider.getPhysicalIdentity() as EntityScopeIdentity,
+                _scope_identity: verifiedIdentity as EntityScopeIdentity,
 
-                _legacy_global_scope:
-                    await this.resolveLegacyGlobalScopeState(
-                        provider.getPhysicalIdentity()
-                    )
+                _legacy_global_scope: legacy
             });
+            initializing = undefined;
 
             _xlog.log(
                 `[entity-manager] registered '${entity_id}'`
@@ -2337,9 +2365,12 @@ export class XEntityManager extends XModule {
             }).toXData();
 
         } catch (err) {
-
-            return new XResponseError(err)
-                .toXData();
+            if (initializing) {
+                try { await initializing.dispose(); } catch { return new XResponseError(new Error("provider cleanup failed")).toXData(); }
+            }
+            return new XResponseError(err).toXData();
+        } finally {
+            if (pending) this.#binding.delete(pending);
         }
     }
 
@@ -2348,6 +2379,7 @@ export class XEntityManager extends XModule {
     /* -------------------------------------------------- */
 
     async _unregister(xcmd: XCommand) {
+        let pending: string | undefined;
 
         try {
 
@@ -2366,6 +2398,12 @@ export class XEntityManager extends XModule {
             const stored =
                 this._entities.get(key);
 
+            if (this.#binding.has(key) || (stored?._provider_type.startsWith("ext-") && !this.#registry.consume(xcmd)))
+                throw new Error("provider unbind denied");
+            if (stored?._provider_type.startsWith("ext-")) {
+                this.#binding.add(key);
+                pending = key;
+            }
             const runtime_deleted =
                 this._entities.delete(key);
 
@@ -2391,6 +2429,8 @@ export class XEntityManager extends XModule {
 
             return new XResponseError(err)
                 .toXData();
+        } finally {
+            if (pending) this.#binding.delete(pending);
         }
     }
 
@@ -2694,10 +2734,18 @@ export class XEntityManager extends XModule {
     /* GET RECORD                                         */
     /* -------------------------------------------------- */
 
+    #validateDelivery(stored: EntityRegistryEntry, started: number) {
+        if (stored._provider instanceof PostgreSQLEntityProvider) {
+            stored._provider.deliveryCheck(started);
+        }
+        if (this._entities.get(stored._scope_identity._registry_key) !== stored) throw new Error("stale entity binding");
+    }
+
     async _get(xcmd: XCommand) {
 
         try {
 
+            const started = performance.now();
             const params =
                 xcmd?._params || {};
 
@@ -2718,6 +2766,7 @@ export class XEntityManager extends XModule {
                     ._provider
                     .get(id);
 
+            this.#validateDelivery(stored, started);
             return new XResponseOK({
                 _record: result
             }).toXData();
@@ -2737,6 +2786,7 @@ export class XEntityManager extends XModule {
 
         try {
 
+            const started = performance.now();
             const params =
                 xcmd?._params || {};
 
@@ -2842,6 +2892,7 @@ export class XEntityManager extends XModule {
                 });
             }
 
+            this.#validateDelivery(stored, started);
             return new XResponseOK({
                 _records: result
             }).toXData();

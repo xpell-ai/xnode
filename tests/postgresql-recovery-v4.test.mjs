@@ -17,7 +17,7 @@ import {migratePostgreSQLStore,provisionPostgreSQLBackupRole,provisionPostgreSQL
  dumpPostgreSQLStore,restorePostgreSQLStore,provisionPostgreSQLRestoredRoles,retirePostgreSQLSource,
  selectPostgreSQLRestoreTarget,verifyPostgreSQLTargetAdmission,verifyPostgreSQLSourceRetirement,admitPostgreSQLRestoredTarget} from '../dist/index.js';
 const sha=b=>createHash('sha256').update(b).digest('hex');
-const tool=async name=>{const p=path.join(process.env.XPELL_PG_TEST_BIN,name);return {_path:p,_sha256:sha(await fs.readFile(p))};};
+const tool=async name=>{const p=path.join(process.env.XPELL_PG_TEST_ARCHIVE_BIN ?? process.env.XPELL_PG_TEST_BIN,name);return {_path:p,_sha256:sha(await fs.readFile(p))};};
 async function scratch(t,bytes){const root=await fs.mkdtemp(path.join(os.tmpdir(),'issue75-v4-'));await fs.chmod(root,0o700);const f=await fs.open(path.join(root,'plain'),'wx+',0o600);await fs.unlink(path.join(root,'plain'));await f.writeFile(bytes);await f.sync();t.after(async()=>{await f.close();await fs.rmdir(root);});return f;}
 async function source(t){
  const f=await ownerFixture(t,{version:4,backup:true});

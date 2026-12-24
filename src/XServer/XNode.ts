@@ -12,6 +12,7 @@ import { setXEventManager, } from "@xpell/core";
 import { _xem, XEventManager } from "@xpell/node-core";
 import { XAI } from "../XAI/XAI.js";
 import FlowManagerModule from "../XFM/FlowManagerModule.js";
+import type { EntityProviderRegistry } from "../XEntityManager/EntityProviderRegistry.js";
 import { XEntityManager } from "../XEntityManager/XEntityManager.js";
 import { createPostgreSQLRuntime, type PostgreSQLRuntimeOptions } from "../XEntityManager/PostgreSQLRuntime.js";
 import type { PostgreSQLOwnerOptions } from "../XEntityManager/PostgreSQLOwnership.js";
@@ -48,6 +49,7 @@ export type XNodeOptions = {
     /** Server-owned EntityManager SQLite policy, separate from XDB storage. */
     _entity_sqlite?: { _require_full_durability?: boolean };
     /** Native trusted PostgreSQL placement, separate from XDB whole-entity storage. */
+    _entity_provider_registry?: EntityProviderRegistry;
     _entity_postgresql?: PostgreSQLRuntimeOptions;
     _modules?: XModule[];
     _routes?: XWebRouteContributor[];
@@ -347,6 +349,7 @@ export class XNode {
 
             await this.loadOwnedModule(new FlowManagerModule());
             this._entity_manager = new XEntityManager({
+                _entity_provider_registry: options._entity_provider_registry,
                 _provider_runtime_context: {
                     _postgresql: options._entity_postgresql ? createPostgreSQLRuntime(options._entity_postgresql) : undefined,
                     _work_folder:

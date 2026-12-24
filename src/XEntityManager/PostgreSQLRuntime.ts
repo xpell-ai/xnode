@@ -94,6 +94,7 @@ export class PostgreSQLRuntime {
     #appContexts = new Map<string, Entry>();
     #forced = new WeakSet<PoolClient>();
     #errorHandlers = new WeakMap<PoolClient, () => void>();
+    #readPools = new Map<Entry, Promise<void> | Pool>();
     #owners = new Map<Entry, NativePostgreSQLOwner>();
     #closedEntries = new Set<Entry>();
     #entryClosures = new Map<Entry, Promise<void>>();
@@ -252,6 +253,37 @@ export class PostgreSQLRuntime {
         if (!privilege || privilege.create_schema || privilege.owner) throw pgError("ROLE");
     }
 
+    /** One-way reservation, exclusively for the controlled v4 synthetic fixture. */
+    reserveFixtureReader(identity: EntityPhysicalIdentity) {
+        const entry = this.#entry(identity), config = entry.config, owner = this.#owners.get(entry);
+        const policy = owner?.policies.get(identity._physical_identity);
+        const endpoint = new URL(entry.connectionString);
+        if (!owner || !policy || policy._ordinary_write || policy._unit_write || !owner.frame._incarnation ||
+            this.#placements.size !== 1 || this.#readPools.has(entry) || entry.admitted ||
+            identity._storage_scope !== "app" || identity._logical_entity_id !== "reference" ||
+            config._expected_schema_version !== 4 || config._tls._mode !== "verify" ||
+            endpoint.hostname !== "127.0.0.1" || !endpoint.port || endpoint.port === "5432" ||
+            !/^ep73_[0-9a-f]{16}$/.test(config._database)) throw pgError("CONFIG");
+        owner.finalCheck();
+        const options = poolConfiguration(config);
+        if (options.connectionString !== entry.connectionString) throw pgError("CONFIG");
+        const pool = new Pool({ ...options, max: 1, idleTimeoutMillis: 0, application_name: "issue248-private" });
+        this.#readPools.set(entry, pool);
+        return {
+            pool, owner, role: owner.runtimeRole(), statement: entry.limits.statement,
+            verify: (client: PoolClient) => this.#verify(client, entry),
+            close: () => this.#closeReader(entry)
+        };
+    }
+
+    #closeReader(entry: Entry) {
+        const pool = this.#readPools.get(entry);
+        if (!pool || pool instanceof Promise) return pool;
+        const closing = pool.end();
+        this.#readPools.set(entry, closing);
+        return closing;
+    }
+
     async #checkout(entry: Entry, attempt: CheckoutAttempt) {
         let client: PoolClient | undefined;
         try {
@@ -272,6 +304,7 @@ export class PostgreSQLRuntime {
 
     async withClient<T>(identity: EntityPhysicalIdentity, action: (client: PoolClient) => Promise<T>): Promise<T> {
         const e = this.#entry(identity);
+        if (this.#readPools.has(e)) throw pgError("UNAVAILABLE");
         if (e.admitted >= e.limits.max + e.limits.waiting) throw pgError("POOL_SATURATED");
         e.admitted++;
         let client: PoolClient | undefined, timer: ReturnType<typeof setTimeout> | undefined;
@@ -338,7 +371,7 @@ export class PostgreSQLRuntime {
         const closing = Promise.resolve().then(async () => {
             let timer: ReturnType<typeof setTimeout> | undefined;
             try {
-                await Promise.race([e.pool.end(), new Promise<never>((_, reject) => { timer = setTimeout(() => {
+                await Promise.race([Promise.all([e.pool.end(), this.#closeReader(e)]), new Promise<never>((_, reject) => { timer = setTimeout(() => {
                     for (const c of e.clients) this.#destroy(e, c);
                     reject(pgError("DRAIN_TIMEOUT"));
                 }, e.limits.drain); })]);

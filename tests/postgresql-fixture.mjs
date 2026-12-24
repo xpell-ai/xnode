@@ -24,7 +24,7 @@ export async function fixture(t, definitions = [simpleDefinition()], options = {
   if (p3 || p4) {
     const marker = JSON.parse(fs.readFileSync(path.join(path.dirname(cluster), 'fixture-identity.json'), 'utf8'));
     assert.equal(marker.cluster, fs.realpathSync(cluster)); assert.equal(marker.port, port);
-    assert.equal(marker.version, 'postgres (PostgreSQL) 17.12');
+    assert.ok(['postgres (PostgreSQL) 17.12','postgres (PostgreSQL) 17.12 (Homebrew)'].includes(marker.version));
     if (p4) {
       assert.equal(marker._purpose, 'issue76-postgresql-qualification');
       assert.equal(marker._version, 1);

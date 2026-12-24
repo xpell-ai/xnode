@@ -14,7 +14,7 @@ import {dumpPostgreSQLStore,restorePostgreSQLStore,inspectPostgreSQLStore,provis
   provisionPostgreSQLOwnerRole} from '../dist/index.js';
 
 async function tool(name){
-  const directory=process.env.XPELL_PG_TEST_BIN;assert.ok(directory?.startsWith('/'),'explicit qualified native binary directory required');
+  const directory=process.env.XPELL_PG_TEST_ARCHIVE_BIN ?? process.env.XPELL_PG_TEST_BIN;assert.ok(directory?.startsWith('/'),'explicit qualified native binary directory required');
   const file=path.join(directory,name);return {_path:file,_sha256:createHash('sha256').update(await fs.readFile(file)).digest('hex')};
 }
 async function scratch(t,bytes){

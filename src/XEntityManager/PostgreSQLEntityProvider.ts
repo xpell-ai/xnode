@@ -3,7 +3,7 @@ import bcrypt from "bcryptjs";
 import type { PoolClient } from "pg";
 import { aggregateEntityRecords, unsupportedEntityProviderCapabilityError, type EntityProvider, type EntityProviderCapability,
     type EntityProviderCapabilityName, type EntityProviderConstructionOptions, type EntityProviderFindOptions, type EntityAggregationRequest } from "./EntityProvider.js";
-import { PostgreSQLRuntime, getPostgreSQLRuntime } from "./PostgreSQLRuntime.js";
+import { sanitizedPGError, PostgreSQLRuntime, getPostgreSQLRuntime } from "./PostgreSQLRuntime.js";
 import { verifyEntitySchema, assertPostgreSQLIdentity, verifyPostgreSQLFence } from "./PostgreSQLSchema.js";
 import { localUnitError, type EntityLocalUnit } from "./EntityLocalUnit.js";
 import type { LocalUnitExecution } from "./EntityLocalUnitBackend.js";
@@ -34,7 +34,130 @@ export class PostgreSQLEntityProvider implements EntityProvider {
     }
 
     #namespace = (name: string) => this.#runtime.namespace(this.#identity, name);
+    // One irreversible profile selection per binding, never controlled by entity JSON.
+    #selected = false;
+    #reader?: ReturnType<PostgreSQLRuntime["reserveFixtureReader"]>;
+    #session?: PoolClient;
+    #busy = false;
+    #pid = 0;
+
+    async admitFixtureReader(exclude: () => Promise<void>) {
+        if (this.#selected || !this.#initialized || this.#disposed) throw pgError("UNAVAILABLE");
+        this.#selected = true;
+        // Reject other layouts, including names that could shadow the control projection.
+        const fields = this.#layout._fields;
+        if (fields.map(f => f._name).sort().join() !== "_created_at,_id,_updated_at,active,name,note,score" ||
+            fields.some(f => f._type === "hash")) throw pgError("CONFIG");
+        const reader = this.#reader = this.#runtime.reserveFixtureReader(this.#identity);
+        const { pool, owner } = reader;
+        const lost = () => { void this.#invalidate(); };
+        pool.on("error", lost);
+        owner.handle.onLost(lost);
+        let client: PoolClient | undefined;
+        try {
+            client = await pool.connect();
+            client.on("error", lost);
+            client.on("end", lost);
+            if (!(client as any).connection.stream.authorized) throw pgError("ROLE");
+            await exclude();
+            await reader.verify(client);
+            await client.query("SET default_transaction_read_only=on");
+            // The controller closes the DB to every new backend, including privileged logins.
+            // A client left over from setup, a prepared transaction or a write grant denies admission.
+            const check = (await client.query(`SELECT pg_backend_pid() AS pid,
+                NOT d.datallowconn AND current_user=session_user AND current_user=$1
+                AND current_setting('transaction_read_only')='on'
+                AND NOT EXISTS (SELECT FROM pg_prepared_xacts WHERE database=current_database())
+                AND (SELECT array_agg(pid ORDER BY pid) FROM pg_stat_activity WHERE datid=d.oid)
+                    = ARRAY[least(pg_backend_pid(),$2::int),greatest(pg_backend_pid(),$2::int)]
+                AND NOT EXISTS (SELECT FROM pg_roles WHERE (rolname=current_user OR oid=d.datdba) AND rolcanlogin)
+                AND NOT has_table_privilege(current_user,$3,'DELETE,TRUNCATE,TRIGGER')
+                AND NOT has_any_column_privilege(current_user,$3,'INSERT,UPDATE') AS ok
+                FROM pg_database d WHERE datname=current_database()`,
+                [reader.role, owner.backendPID(), this.#namespace(this.#layout._table)])).rows[0];
+            if (check?.ok !== true) throw pgError("ROLE");
+            await verifyEntitySchema(client, this.#namespace, this.#layout);
+            await owner.probe();
+            owner.finalCheck();
+            this.#pid = check.pid;
+            if (this.#disposed || this.#reader !== reader || client.getTransactionStatus() !== "I" ||
+                !(await client.query(this.#gate() + " SELECT ok FROM gate", this.#proof())).rows[0]?.ok)
+                throw pgError("UNAVAILABLE");
+            owner.finalCheck();
+            if (this.#disposed || this.#reader !== reader) throw pgError("UNAVAILABLE");
+            this.#session = client;
+            client.release();
+        } catch (error) {
+            client?.release(true);
+            await this.#invalidate();
+            throw sanitizedPGError(error);
+        }
+    }
+
+    async #invalidate() {
+        const reader = this.#reader;
+        this.#session = undefined;
+        this.#reader = undefined;
+        await reader?.close();
+    }
+
+    #proof() {
+        const reader = this.#reader!, f = reader.owner.frame;
+        return [f._store_id, f._incarnation, f._owner_id, f._epoch, this.#layout._identity,
+            this.#layout._layout_hash, this.#pid, reader.role];
+    }
+
+    #gate() {
+        return `WITH gate AS MATERIALIZED (SELECT EXISTS (
+            SELECT FROM ${this.#namespace("ep_store_instance")} i
+            JOIN ${this.#namespace("ep_fence")} f USING (store_id)
+            CROSS JOIN ${this.#namespace("ep_entities")} e
+            WHERE i.singleton AND i.store_id=$1 AND i.incarnation=$2 AND i.lifecycle='active'
+              AND f.singleton AND f.required AND f.owner_id=$3 AND f.epoch=$4
+              AND e.physical_identity=$5 AND e.layout_sha256=$6
+              AND pg_backend_pid()=$7 AND current_user=$8 AND session_user=current_user
+              AND current_setting('transaction_read_only')='on'
+              AND current_setting('search_path')='pg_catalog'
+              AND current_setting('TimeZone')='UTC') AS ok)`;
+    }
+
+    deliveryCheck(started?: number) {
+        if (!this.#selected) return;
+        if (started !== undefined && this.#reader && performance.now() - started >= this.#reader.statement)
+            throw pgError("TIMEOUT");
+        if (!this.#session || this.#disposed || !this.#reader) throw pgError("UNAVAILABLE");
+        this.#reader.owner.finalCheck();
+    }
+
+    async #read<T>(sql: string, values: any[], decode: (rows: any[]) => T) {
+        this.deliveryCheck();
+        const reader = this.#reader!;
+        if (this.#busy) throw pgError("POOL_SATURATED");
+        const leave = reader.owner.enter(false);
+        const deadline = performance.now() + reader.statement;
+        this.#busy = true;
+        let client: PoolClient | undefined;
+        try {
+            client = await reader.pool.connect();
+            this.deliveryCheck();
+            if (client !== this.#session || client.getTransactionStatus() !== "I") throw pgError("UNAVAILABLE");
+            const result = await client.query(this.#gate() + sql, [...this.#proof(), ...values]);
+            if (client.getTransactionStatus() !== "I" || result.command !== "SELECT" ||
+                !result.rows.length || result.rows.some(row => row.ok !== true)) throw pgError("UNAVAILABLE");
+            const value = decode(result.rows);
+            this.deliveryCheck();
+            if (performance.now() >= deadline) throw pgError("TIMEOUT");
+            client.release();
+            return value;
+        } catch (error) {
+            client?.release(true);
+            await this.#invalidate();
+            throw sanitizedPGError(error);
+        } finally { leave(); this.#busy = false; }
+    }
+
     async init() {
+        if (this.#selected) throw pgError("UNAVAILABLE");
         this.#initialized = false;
         await this.#runtime.transaction(this.#identity, false, client => verifyEntitySchema(client, this.#namespace, this.#layout));
         this.#disposed = false; this.#initialized = true;
@@ -45,7 +168,7 @@ export class PostgreSQLEntityProvider implements EntityProvider {
         await this.init();
     }
     async #operation<T>(write: boolean, action: (client: PoolClient) => Promise<T>) {
-        if (!this.#initialized || this.#disposed) throw pgError("UNAVAILABLE");
+        if (!this.#initialized || this.#disposed || this.#selected) throw pgError("UNAVAILABLE");
         const owner = write ? this.#runtime.ordinaryOwner(this.#identity) : undefined;
         const leave = owner?.enter();
         try { return await this.#runtime.transaction(this.#identity, write, async client => {
@@ -117,6 +240,16 @@ export class PostgreSQLEntityProvider implements EntityProvider {
         });
     }
     async get(id: string) {
+        if (this.#selected) {
+            const where = whereSQL(this.#layout, { _id: id }, 8);
+            return this.#read(` SELECT gate.ok, data.* FROM gate LEFT JOIN LATERAL
+                (SELECT true AS present, ${recordSelect(this.#layout)}
+                 FROM ${this.#namespace(this.#layout._table)}${where._sql} LIMIT 2) data ON gate.ok`,
+                where._values, rows => {
+                    if (rows.length > 1) throw pgError("CONSTRAINT");
+                    return rows[0].present ? decodeRecord(this.#layout, rows[0]) : null;
+                });
+        }
         const where = whereSQL(this.#layout, { _id: id });
         return this.#operation(false, async client => {
             const rows = (await client.query(`SELECT ${recordSelect(this.#layout)} FROM ${this.#namespace(this.#layout._table)}${where._sql}`, where._values)).rows;
@@ -125,6 +258,26 @@ export class PostgreSQLEntityProvider implements EntityProvider {
         });
     }
     async find(query: any = {}, options: EntityProviderFindOptions = {}) {
+        if (this.#selected) {
+            const where = whereSQL(this.#layout, query, 8), page = pageOptions(options), order = orderSQL(this.#layout, options);
+            const source = this.#namespace(this.#layout._table) + where._sql;
+            const first = 9 + where._values.length;
+            // Total survives an empty slice. Outer order is explicit even on equal sort keys.
+            return this.#read(` SELECT gate.ok,
+                CASE WHEN gate.ok THEN (SELECT count(*)::text FROM ${source}) END AS total, data.*
+                FROM gate LEFT JOIN LATERAL (
+                    SELECT row_number() OVER (${order}) AS position, ${recordSelect(this.#layout)}
+                    FROM ${source}${order} LIMIT $${first} OFFSET $${first + 1}
+                ) data ON gate.ok ORDER BY data.position`,
+                [...where._values, page._limit, page._skip], rows => {
+                    const total = exactCount(rows[0].total);
+                    const data = rows.filter(r => r.position !== null).map(r => decodeRecord(this.#layout, r));
+                    return { _meta: { _name: this.#identity._logical_entity_id, ...page,
+                        _total_records: total, _records: data.length,
+                        ...(options._include_schema ? { _schema: structuredClone(this.#layout._schema) } : {}) },
+                        _data: data, _vectors_ids: {}, _matrices: {} };
+                });
+        }
         const where = whereSQL(this.#layout, query), page = pageOptions(options), order = orderSQL(this.#layout, options);
         return this.#operation(false, async client => {
             const total = exactCount((await client.query(`SELECT count(*)::text AS total FROM ${this.#namespace(this.#layout._table)}${where._sql}`, where._values)).rows[0].total);
@@ -136,6 +289,12 @@ export class PostgreSQLEntityProvider implements EntityProvider {
         });
     }
     async count(query: any = {}) {
+        if (this.#selected) {
+            const where = whereSQL(this.#layout, query, 8);
+            return this.#read(` SELECT ok, CASE WHEN ok THEN (SELECT count(*)::text FROM
+                ${this.#namespace(this.#layout._table)}${where._sql}) END AS total FROM gate`,
+                where._values, rows => exactCount(rows[0].total));
+        }
         const where = whereSQL(this.#layout, query);
         return this.#operation(false, async client => exactCount((await client.query(`SELECT count(*)::text AS total FROM ${this.#namespace(this.#layout._table)}${where._sql}`, where._values)).rows[0].total));
     }
@@ -202,5 +361,5 @@ export class PostgreSQLEntityProvider implements EntityProvider {
     assertCapability(name: EntityProviderCapabilityName) { const c = this.getCapability(name); if (!c._supported) throw unsupportedEntityProviderCapabilityError(this, name); return c; }
     getPhysicalIdentity() { return JSON.parse(JSON.stringify(this.#identity)); }
     getRuntimeEntityHandle(): never { throw unsupportedEntityProviderCapabilityError(this, "runtime-entity-handle"); }
-    async dispose() { this.#disposed = true; this.#initialized = false; return { _disposed: true, _physical_unregistered: false }; }
+    async dispose() { this.#disposed = true; await this.#invalidate(); this.#initialized = false; return { _disposed: true, _physical_unregistered: false }; }
 }
