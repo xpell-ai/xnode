@@ -7,15 +7,18 @@ import { pgNamespace } from "./PostgreSQLRuntime.js";
 export async function catalogFingerprints(client: Pick<Client, "query">, schema: string,
     tables: readonly [string] | readonly [string, string]) {
     const names = [...tables, "ep_store", "ep_migrations", "ep_entities"].map(name => pgNamespace(schema, name));
+    // Fixed cardinality lets the planner cost both shapes without inspecting
+    // the supplied names. Never interpolate a relation into the prepared text.
+    const inputs = names.map((_, i) => `($${i + 1}::text,${i + 1})`).join(",");
     const { rows } = await client.query({
-        name: "xpell_catalog_fingerprints_v1",
-        values: [names, tables.length],
+        name: "xpell_catalog_fingerprints_v1_" + tables.length,
+        values: names,
         text: `WITH required AS MATERIALIZED (
           SELECT c.oid, t.pos, c.relkind, c.relpersistence,
             NOT EXISTS (SELECT 1 FROM pg_index i JOIN pg_class ic ON ic.oid=i.indexrelid WHERE i.indrelid=c.oid
               AND (NOT i.indisvalid OR NOT i.indisready OR NOT i.indislive OR ic.relkind<>'i' OR ic.relpersistence<>'p')) AS indexes_ready,
             NOT EXISTS (SELECT 1 FROM pg_trigger g WHERE g.tgrelid=c.oid AND NOT g.tgisinternal AND g.tgenabled<>'O') AS triggers_enabled
-          FROM unnest($1::text[]) WITH ORDINALITY t(name,pos) LEFT JOIN pg_class c ON c.oid=to_regclass(t.name)
+          FROM (VALUES ${inputs}) t(name,pos) LEFT JOIN pg_class c ON c.oid=to_regclass(t.name)
         )
         SELECT r.pos, CASE WHEN NOT EXISTS (
           SELECT FROM required WHERE relkind IS DISTINCT FROM 'r' OR relpersistence IS DISTINCT FROM 'p'
@@ -26,9 +29,9 @@ export async function catalogFingerprints(client: Pick<Client, "query">, schema:
             (SELECT json_agg(pg_get_constraintdef(c.oid) ORDER BY pg_get_constraintdef(c.oid)) FROM pg_constraint c WHERE c.conrelid=r.oid) AS constraints,
             (SELECT json_agg(json_build_array(pg_get_triggerdef(t.oid),pg_get_functiondef(t.tgfoid)) ORDER BY t.tgname) FROM pg_trigger t WHERE t.tgrelid=r.oid AND NOT t.tgisinternal) AS triggers
         ) ddl) END AS evidence
-        FROM required r WHERE r.pos <= $2::int ORDER BY r.pos`
+        FROM required r WHERE r.pos <= ${tables.length} ORDER BY r.pos`
     });
-    if (rows.length !== tables.length || rows.some((row, i) => Number(row.pos) !== i + 1 || !row.evidence?.columns))
+    if (rows.length !== tables.length || rows.some((row, i) => row.pos !== i + 1 || !row.evidence?.columns))
         throw pgError("SCHEMA_MISMATCH");
     return rows.map(row => digest(canonicalJSON(row.evidence)));
 }
