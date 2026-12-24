@@ -1,3 +1,4 @@
+import { catalogFingerprints } from "./PostgreSQLCatalog.js";
 import { randomUUID } from "node:crypto";
 import { recoveryDDL, recoveryChecksum, recoveryDescription, recoveryState, RECOVERY_TABLES } from "./PostgreSQLRecovery.js";
 import { assertPostgreSQLPause, type PostgreSQLStoreOwner, type PostgreSQLWritePause } from "./PostgreSQLOwnership.js";
@@ -125,47 +126,41 @@ END $guard$`);
 }
 
 export async function fingerprint(client: PoolClient, schema: string, table: string) {
-    // Deparsed DDL omits activation/persistence/index-build state. Enforce these
-    // independently of the stored digest, including the durable identity/ledger tables.
-    const relations = [table, "ep_store", "ep_migrations", "ep_entities"].map(name => pgNamespace(schema, name));
-    const states = (await client.query(`SELECT c.relkind,c.relpersistence,
-      NOT EXISTS(SELECT 1 FROM pg_index i JOIN pg_class ic ON ic.oid=i.indexrelid WHERE i.indrelid=c.oid
-        AND (NOT i.indisvalid OR NOT i.indisready OR NOT i.indislive OR ic.relkind<>'i' OR ic.relpersistence<>'p')) AS indexes_ready,
-      NOT EXISTS(SELECT 1 FROM pg_trigger t WHERE t.tgrelid=c.oid AND NOT t.tgisinternal AND t.tgenabled<>'O') AS triggers_enabled
-      FROM unnest($1::text[]) required(name) LEFT JOIN pg_class c ON c.oid=to_regclass(required.name)`, [relations])).rows;
-    if (states.length !== relations.length || states.some(s => s.relkind !== "r" || s.relpersistence !== "p" || !s.indexes_ready || !s.triggers_enabled)) throw pgError("SCHEMA_MISMATCH");
-    const result = await client.query(`SELECT
-      (SELECT json_agg(row_to_json(c) ORDER BY c.attnum) FROM (SELECT a.attnum,a.attname,format_type(a.atttypid,a.atttypmod) AS type,a.attnotnull,a.attcollation::regcollation::text AS collation,pg_get_expr(d.adbin,d.adrelid) AS default_value FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid=to_regclass($1) AND a.attnum>0 AND NOT a.attisdropped) c) AS columns,
-      (SELECT json_agg(pg_get_indexdef(i.indexrelid) ORDER BY pg_get_indexdef(i.indexrelid)) FROM pg_index i WHERE i.indrelid=to_regclass($1)) AS indexes,
-      (SELECT json_agg(pg_get_constraintdef(c.oid) ORDER BY pg_get_constraintdef(c.oid)) FROM pg_constraint c WHERE c.conrelid=to_regclass($1)) AS constraints,
-      (SELECT json_agg(json_build_array(pg_get_triggerdef(t.oid),pg_get_functiondef(t.tgfoid)) ORDER BY t.tgname) FROM pg_trigger t WHERE t.tgrelid=to_regclass($1) AND NOT t.tgisinternal) AS triggers`, [pgNamespace(schema, table)]);
-    if (!result.rows[0].columns) throw pgError("SCHEMA_MISMATCH");
-    return digest(canonicalJSON(result.rows[0]));
+    return (await catalogFingerprints(client, schema, [table]))[0];
 }
 
 export async function verifyEntitySchema(client: PoolClient, namespace: (name: string) => string, layout: PGLayout) {
-    const metadata = (await client.query(`SELECT identity_hash,physical_identity,definition_sha256,layout_sha256,table_name,ddl_sha256,ddl_plan_sha256 FROM ${namespace("ep_entities")} WHERE identity_hash=$1`, [digest(layout._identity)])).rows;
+    const metadata = (await client.query(`SELECT identity_hash,physical_identity,definition_sha256,layout_sha256,table_name,ddl_sha256,ddl_plan_sha256,
+        n.nspname, pg_has_role(current_user,c.relowner,'MEMBER') AS owner, has_table_privilege(current_user,c.oid,'TRUNCATE,TRIGGER') AS unsafe
+        FROM ${namespace("ep_entities")} e JOIN pg_class c ON c.oid=to_regclass($2)
+        JOIN pg_namespace n ON n.oid=c.relnamespace WHERE e.identity_hash=$1`, [digest(layout._identity), namespace(layout._table)])).rows;
     const m = metadata[0];
     if (metadata.length !== 1 || m.physical_identity !== layout._identity || m.definition_sha256 !== layout._definition_hash || m.layout_sha256 !== layout._layout_hash || m.table_name !== layout._table) throw pgError("SCHEMA_MISMATCH");
-    const namespaceText = namespace(layout._table);
-    const schema = (await client.query("SELECT n.nspname, pg_has_role(current_user,c.relowner,'MEMBER') AS owner, has_table_privilege(current_user,c.oid,'TRUNCATE,TRIGGER') AS unsafe FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.oid=to_regclass($1)", [namespaceText])).rows[0];
-    if (!schema || schema.owner || schema.unsafe || await fingerprint(client, schema.nspname, layout._table) !== m.ddl_sha256
-        || digest(canonicalJSON(recordDDL(schema.nspname, layout))) !== m.ddl_plan_sha256) throw pgError("SCHEMA_MISMATCH");
-    const all = (await client.query(`SELECT physical_identity AS identity,definition_sha256 AS definition,layout_sha256 AS layout FROM ${namespace("ep_entities")} ORDER BY physical_identity COLLATE "C"`)).rows;
+    if (m.owner || m.unsafe || await fingerprint(client, m.nspname, layout._table) !== m.ddl_sha256
+        || digest(canonicalJSON(recordDDL(m.nspname, layout))) !== m.ddl_plan_sha256) throw pgError("SCHEMA_MISMATCH");
+    const store = (await client.query(`SELECT store_id,schema_version,inventory_sha256,
+        (SELECT json_agg(i ORDER BY i.identity COLLATE "C") FROM (
+            SELECT physical_identity AS identity,definition_sha256 AS definition,layout_sha256 AS layout FROM ${namespace("ep_entities")}
+        ) i) AS inventory FROM ${namespace("ep_store")} WHERE singleton=TRUE`)).rows[0];
+    if (!store || !store.inventory) throw pgError("SCHEMA_MISMATCH");
+    const all: { identity: string }[] = store.inventory;
     all.sort((a, b) => a.identity < b.identity ? -1 : a.identity > b.identity ? 1 : 0);
-    const store = (await client.query(`SELECT store_id,schema_version,inventory_sha256 FROM ${namespace("ep_store")} WHERE singleton=TRUE`)).rows[0];
-    if (!store || digest(canonicalJSON(all)) !== store.inventory_sha256) throw pgError("SCHEMA_MISMATCH");
+    if (digest(canonicalJSON(all)) !== store.inventory_sha256) throw pgError("SCHEMA_MISMATCH");
     const ledger = (await client.query(`SELECT version,checksum FROM ${namespace("ep_migrations")} ORDER BY version`)).rows;
     if (ledger.length !== store.schema_version || ledger.some((m, i) => m.version !== i + 1 || m.checksum !== MIGRATION_CHECKSUMS[i + 1])) throw pgError("MIGRATION_MISMATCH");
     if (store.schema_version >= 3) await verifyFenceStructure(client, namespace, store.store_id);
-    if (store.schema_version === 4) await recoveryState(client, schema.nspname, store.store_id);
+    if (store.schema_version === 4) await recoveryState(client, m.nspname, store.store_id);
 }
 
 async function verifyFenceStructure(client: PoolClient, ns: (name: string) => string, storeId: string) {
     const relation = ns("ep_fence");
-    const schema = (await client.query("SELECT n.nspname,pg_has_role(current_user,c.relowner,'MEMBER') AS owner,has_table_privilege(current_user,c.oid,'INSERT,DELETE,TRUNCATE,TRIGGER') AS unsafe FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.oid=to_regclass($1)", [relation])).rows[0];
-    const ledger = (await client.query(`SELECT description FROM ${ns("ep_migrations")} WHERE version=3`)).rows;
-    if (!schema || schema.owner || schema.unsafe || ledger.length !== 1 || ledger[0].description !== "fence-v1:" + await fingerprint(client, schema.nspname, "ep_fence")) throw pgError("SCHEMA_MISMATCH");
+    const ledger = (await client.query(`SELECT m.description,n.nspname,pg_has_role(current_user,c.relowner,'MEMBER') AS owner,
+        has_table_privilege(current_user,c.oid,'INSERT,DELETE,TRUNCATE,TRIGGER') AS unsafe
+        FROM ${ns("ep_migrations")} m JOIN pg_class c ON c.oid=to_regclass($1)
+        JOIN pg_namespace n ON n.oid=c.relnamespace WHERE m.version=3`, [relation])).rows;
+    const fence = ledger[0];
+    if (ledger.length !== 1 || fence.owner || fence.unsafe ||
+        fence.description !== "fence-v1:" + await fingerprint(client, fence.nspname, "ep_fence")) throw pgError("SCHEMA_MISMATCH");
     const privileges = (await client.query(`SELECT a.attname,has_column_privilege(current_user,a.attrelid,a.attnum,'SELECT') AS readable,has_column_privilege(current_user,a.attrelid,a.attnum,'UPDATE') AS writable FROM pg_attribute a WHERE a.attrelid=to_regclass($1) AND a.attnum>0 AND NOT a.attisdropped`, [relation])).rows;
     if (privileges.length !== 6 || privileges.some(p => !p.readable || p.writable !== (p.attname === "lock_anchor"))) throw pgError("ROLE");
     const row = (await client.query(`SELECT store_id,required,owner_id,epoch::text AS epoch FROM ${relation} WHERE singleton=TRUE`)).rows;

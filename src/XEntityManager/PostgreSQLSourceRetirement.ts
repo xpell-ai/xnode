@@ -1,5 +1,7 @@
 import { physicalEndpoint, physicalTarget, recoveryState, RECOVERY_TABLES, RECOVERY_FUNCTIONS, uuid } from "./PostgreSQLRecovery.js";
-import { randomUUID } from "node:crypto";
+import { randomUUID, X509Certificate } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { checkServerIdentity, TLSSocket } from "node:tls";
 import { Client } from "pg";
 import { pgNamespace, poolConfiguration, safeIdentifier, sanitizedPGError, type PostgreSQLConnectionOptions } from "./PostgreSQLRuntime.js";
 import { canonicalJSON, digest, pgError, quote } from "./PostgreSQLValues.js";
@@ -43,7 +45,8 @@ function restoreOrigin(value: unknown): PostgreSQLRestoreOrigin {
 }
 async function connect(c: PostgreSQLConnectionOptions) {
     if (![3,4].includes(c._expected_schema_version??1)) throw denied();
-    const client = new Client({ ...poolConfiguration(c), connectionTimeoutMillis: 5000, query_timeout: 10000,
+    const config = poolConfiguration(c);
+    const client = new Client({ ...config, connectionTimeoutMillis: 5000, query_timeout: 10000,
         statement_timeout: 10000, lock_timeout: 10000, idle_in_transaction_session_timeout: 10000 });
     client.on("error", () => {});
     let connected = false;
@@ -51,12 +54,12 @@ async function connect(c: PostgreSQLConnectionOptions) {
         await client.connect();
         connected = true;
         await client.query("SELECT set_config('search_path','pg_catalog',false),set_config('synchronous_commit','on',false)");
-        return client;
+        return { client, config, endpoint: endpoint(c, config) };
     } catch {
         // The pinned driver's connect() can reject synchronously when native
         // network policy denies Socket.connect. Never send a Terminate packet
         // through that unopened socket: it can emit an unhandled cleanup error.
-        const stream = (client as any).connection?.stream;
+        const stream = client.connection.stream;
         stream?.on("error", () => {}); stream?.destroy();
         if (connected) await client.end().catch(() => {});
         else {
@@ -69,7 +72,26 @@ async function connect(c: PostgreSQLConnectionOptions) {
         throw denied();
     }
 }
-async function identity(client: Client, c: PostgreSQLConnectionOptions): Promise<PostgreSQLSourceAnchor> {
+/** Reconstruct the historical endpoint only from the original pinned leaf and a live, verified same-key peer. */
+function historicalEndpoint(c: PostgreSQLConnectionOptions, { client, config }: Awaited<ReturnType<typeof connect>>) {
+    if (c._expected_schema_version !== 4 || !c._tls._previous_ca_file) return undefined;
+    const socket = client.connection.stream;
+    if (!(socket instanceof TLSSocket) || !socket.authorized) return undefined;
+    try {
+        const ca = readFileSync(c._tls._previous_ca_file, "utf8");
+        if (!/^\s*-----BEGIN CERTIFICATE-----[\w+/=\s]+-----END CERTIFICATE-----\s*$/.test(ca)) return undefined;
+        const original = new X509Certificate(ca), peer = socket.getPeerX509Certificate();
+        if (!peer || original.subject !== original.issuer || !original.verify(original.publicKey) ||
+            checkServerIdentity(client.host, original.toLegacyObject()) ||
+            checkServerIdentity(client.host, peer.toLegacyObject())) return undefined;
+        const spki = { type: "spki", format: "der" } as const;
+        if (!original.publicKey.export(spki).equals(peer.publicKey.export(spki))) return undefined;
+        return endpoint(c, { ...config, ssl: { rejectUnauthorized: true, ca } });
+    } catch {
+        return undefined;
+    }
+}
+async function identity(client: Client, c: PostgreSQLConnectionOptions, observedEndpoint: string): Promise<PostgreSQLSourceAnchor> {
     const r = (await client.query(`SELECT d.oid::text AS db,n.oid::text AS schema,
         current_setting('server_version_num') AS version,current_setting('fsync') AS fsync,
         current_setting('full_page_writes') AS pages,current_setting('synchronous_commit') AS sync,
@@ -82,7 +104,7 @@ async function identity(client: Client, c: PostgreSQLConnectionOptions): Promise
         r[0].inventory_sha256 !== c._expected_inventory_sha256) throw denied();
     const ledger = (await client.query(`SELECT version,checksum FROM ${ns(c,"ep_migrations")} ORDER BY version`)).rows;
     if (ledger.length !== c._expected_schema_version || ledger.some((m,i) => m.version !== i+1 || m.checksum !== MIGRATION_CHECKSUMS[i+1])) throw denied();
-    return { _endpoint:endpoint(c),_database_oid:r[0].db,_schema_oid:r[0].schema,
+    return { _endpoint:observedEndpoint,_database_oid:r[0].db,_schema_oid:r[0].schema,
         _store_id:r[0].store_id,_inventory_sha256:r[0].inventory_sha256,_owner_id:r[0].owner_id,_epoch:r[0].epoch, ...(c._expected_schema_version===4?{_incarnation:(await recoveryState(client,c._schema,c._expected_store_id)).instance.incarnation}:{}) };
 }
 async function authorities(client: Client, o: Authority, retired: boolean) {
@@ -144,34 +166,48 @@ async function authorities(client: Client, o: Authority, retired: boolean) {
 /** Capture only while the genuine source owner is paused. Put this in the authenticated backup manifest. */
 export async function inspectPostgreSQLSource(options: { _connection:PostgreSQLConnectionOptions; _owner:PostgreSQLStoreOwner; _pause:PostgreSQLWritePause }) {
     assertPostgreSQLPause(options._pause,options._owner,options._connection);
-    const client = await connect(options._connection);
+    const connection = await connect(options._connection);
+    const { client } = connection;
     try {
-        const source = await identity(client,options._connection); anchor(source);
+        const source = await identity(client,options._connection,connection.endpoint); anchor(source);
         const ownership = options._owner._ownership;
         if (ownership._mode !== "epoch-v1" || source._owner_id !== ownership._owner_id || source._epoch !== ownership._epoch) throw denied();
         await options._owner.probe(); assertPostgreSQLPause(options._pause,options._owner);
         return Object.freeze(source);
     } catch { throw denied(); } finally { await client.end().catch(() => {}); }
 }
+async function verifyRetiredSource(connection: Awaited<ReturnType<typeof connect>>, options: Verification) {
+    const { client } = connection, before = options._source;
+    anchor(before);
+    try {
+        const source = await identity(client, options._connection, connection.endpoint);
+        const comparable = { ...source, _owner_id: before._owner_id, _epoch: before._epoch };
+        if (source._endpoint !== before._endpoint && historicalEndpoint(options._connection, connection) === before._endpoint) {
+            comparable._endpoint = before._endpoint;
+        }
+        if (canonicalJSON(comparable) !== canonicalJSON(before) || source._owner_id === before._owner_id ||
+            source._epoch !== (BigInt(before._epoch) + 1n).toString()) throw denied();
+        await authorities(client, options, true);
+        if (options._connection._expected_schema_version === 4) {
+            const state = await recoveryState(client, options._connection._schema, options._connection._expected_store_id);
+            const approved = restoreOrigin(JSON.parse(state.admission.source_anchor));
+            if (state.instance.lifecycle !== "retired" || state.admission.source_anchor !== canonicalJSON(approved) ||
+                canonicalJSON(approved._source) !== canonicalJSON(before) || state.admission.retirement_epoch !== source._epoch) throw denied();
+            return state;
+        }
+    } catch { throw denied(); }
+}
 /** Independent positive database verification; an outage never creates proof. */
 export async function verifyPostgreSQLSourceRetirement(options: Verification): Promise<PostgreSQLRetirementProof> {
     anchor(options._source);
-    const client = await connect(options._connection);
+    const connection = await connect(options._connection);
+    const { client } = connection;
     try {
         await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-        const source = await identity(client,options._connection), before = options._source;
-        if (canonicalJSON({...source,_owner_id:before._owner_id,_epoch:before._epoch}) !== canonicalJSON(before) ||
-            source._owner_id === before._owner_id || source._epoch !== (BigInt(before._epoch)+1n).toString()) throw denied();
-        await authorities(client,options,true);
-        if(options._connection._expected_schema_version===4) {
-            const state=await recoveryState(client,options._connection._schema,options._connection._expected_store_id);
-            const approved=restoreOrigin(JSON.parse(state.admission.source_anchor));
-            if(state.instance.lifecycle!=="retired"||state.admission.source_anchor!==canonicalJSON(approved)||
-                canonicalJSON(approved._source)!==canonicalJSON(before)||state.admission.retirement_epoch!==source._epoch)throw denied();
-        }
+        await verifyRetiredSource(connection, options);
         await client.query("COMMIT");
         const proof = Object.freeze({}) as PostgreSQLRetirementProof;
-        proofs.set(proof,{...options,_connection:structuredClone(options._connection),_source:structuredClone(before)});
+        proofs.set(proof, {...options, _connection: structuredClone(options._connection), _source: structuredClone(options._source)});
         return proof;
     } catch { throw denied(); } finally { await client.end().catch(() => {}); }
 }
@@ -195,14 +231,15 @@ export async function retirePostgreSQLSource(options: Verification & {
     const ownership = options._owner._ownership;
     if (ownership._mode !== "epoch-v1" || ownership._owner_id !== options._source._owner_id || ownership._epoch !== options._source._epoch) throw denied();
     await options._owner.probe();
-    const client = await connect(options._connection);
+    const connection = await connect(options._connection);
+    const { client } = connection;
     let submitted = false;
     try {
         await client.query("BEGIN");
         // The genuine owner retains its advisory session. This exclusive fence-row
         // barrier waits for every preceding qualified write transaction to finish.
         await client.query(`SELECT singleton FROM ${ns(options._connection,"ep_fence")} WHERE singleton FOR UPDATE`);
-        if (canonicalJSON(await identity(client,options._connection)) !== canonicalJSON(options._source)) throw denied();
+        if (canonicalJSON(await identity(client,options._connection,connection.endpoint)) !== canonicalJSON(options._source)) throw denied();
         const tables = await authorities(client,options,false);
         await options._owner.probe(); assertPostgreSQLPause(options._pause,options._owner);
         const changed = await client.query(`UPDATE ${ns(options._connection,"ep_fence")} SET owner_id=$1,epoch=epoch+1
@@ -233,23 +270,27 @@ export async function retirePostgreSQLSource(options: Verification & {
     return verifyPostgreSQLSourceRetirement(options);
 }
 
-async function observedRestore(c:PostgreSQLConnectionOptions) {
+async function observedRestore(c:PostgreSQLConnectionOptions, verifyHistory = false) {
     if(c._expected_schema_version!==4)throw pgError("RESTORE_ADMISSION");
-    const client=await connect(c);
+    const connection = await connect(c);
+    const { client } = connection;
     try {
-        await identity(client,c);
+        await identity(client, c, connection.endpoint);
         const state=await recoveryState(client,c._schema,c._expected_store_id),origin=restoreOrigin(state.origin);
         if(!["quarantined","admitted"].includes(state.instance.lifecycle))throw pgError("RESTORE_ADMISSION");
-        return {target:await physicalTarget(client,c),origin,lifecycle:state.instance.lifecycle};
+        return {target:await physicalTarget(client,c,connection.endpoint),origin,lifecycle:state.instance.lifecycle,
+            historicalEndpoint:verifyHistory ? historicalEndpoint(c,connection) : undefined, runtimeRole:client.user!};
     } finally {await client.end().catch(()=>{});}
 }
 
 /** Fresh positive canonical-source selection verification. This operation never selects. */
 export async function verifyPostgreSQLTargetAdmission(options:TargetVerification):Promise<PostgreSQLTargetAdmission> {
-    const observed=await observedRestore(options._connection),authority=options._source_authority;
-    await verifyPostgreSQLSourceRetirement({...authority,_source:observed.origin._source});
-    const client=await connect(authority._connection);
+    const observed=await observedRestore(options._connection,true),authority=options._source_authority;
+    const connection = await connect(authority._connection);
+    const { client } = connection;
     try {
+        await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+        const state = await verifyRetiredSource(connection, {...authority, _source: observed.origin._source});
         // Restart verification cannot inherit nomination/maintenance authority
         // or unnecessarily read business records through backup/runtime roles.
         const unsafe=(await client.query(`SELECT has_database_privilege(current_user,current_database(),'CREATE,TEMP') OR
@@ -257,12 +298,15 @@ export async function verifyPostgreSQLTargetAdmission(options:TargetVerification
             WHERE n.nspname=$1 AND c.relkind='r' AND c.relname NOT IN ('ep_store','ep_entities','ep_migrations','ep_fence','ep_store_instance','ep_restore_admission')
             AND has_table_privilege(current_user,c.oid,'SELECT')) AS unsafe`,[authority._connection._schema])).rows[0];
         if(unsafe.unsafe)throw pgError("ROLE");
-        const state=await recoveryState(client,authority._connection._schema,authority._connection._expected_store_id);
-        if(state.instance.lifecycle!=="retired"||state.admission.source_anchor!==canonicalJSON(observed.origin)||
-            state.admission.selected_target!==canonicalJSON(observed.target)||state.admission.selection_provenance!==canonicalJSON(observed.origin))throw pgError("RESTORE_ADMISSION");
+        const selected = state?.admission.selected_target;
+        const matchesTarget = selected === canonicalJSON(observed.target) || (observed.historicalEndpoint !== undefined &&
+            selected === canonicalJSON({...observed.target, _endpoint: observed.historicalEndpoint}));
+        if (!state || !matchesTarget || state.admission.source_anchor !== canonicalJSON(observed.origin) ||
+            state.admission.selection_provenance !== canonicalJSON(observed.origin)) throw pgError("RESTORE_ADMISSION");
+        await client.query("COMMIT");
         const proof=Object.freeze({}) as PostgreSQLTargetAdmission;
         admissions.set(proof,{_connection:structuredClone(options._connection),_source_authority:structuredClone(authority),_target:observed.target,
-            _runtime_role:decodeURIComponent(new URL(poolConfiguration(options._connection).connectionString!).username)});
+            _runtime_role:observed.runtimeRole});
         return proof;
     } finally {await client.end().catch(()=>{});}
 }
@@ -290,13 +334,15 @@ export async function selectPostgreSQLRestoreTarget(options:Verification & {
     const observed=await observedRestore(options._target_connection);
     if(canonicalJSON(observed.origin._source)!==canonicalJSON(options._source))throw pgError("RESTORE_ADMISSION");
     await verifyPostgreSQLSourceRetirement(options);
-    const client=await connect(options._connection);let submitted=false;
+    const connection = await connect(options._connection);
+    const { client } = connection;
+    let submitted=false;
     try {
         await client.query("BEGIN");
         await client.query(`SELECT singleton FROM ${ns(options._connection,"ep_restore_admission")} WHERE singleton FOR UPDATE`);
         const state=await recoveryState(client,options._connection._schema,options._connection._expected_store_id);
         await authorities(client,options,false); // Selection must be the maintenance owner, never the verifier.
-        const source=await identity(client,options._connection);
+        const source=await identity(client,options._connection,connection.endpoint);
         if(state.instance.lifecycle!=="retired"||state.admission.source_anchor!==canonicalJSON(observed.origin)||source._epoch!==(BigInt(options._source._epoch)+1n).toString()||
             canonicalJSON({...source,_owner_id:options._source._owner_id,_epoch:options._source._epoch})!==canonicalJSON(options._source))throw denied();
         const target=canonicalJSON(observed.target),provenance=canonicalJSON(observed.origin);
