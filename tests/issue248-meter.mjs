@@ -5,8 +5,21 @@ import assert from 'node:assert/strict';
 let phase;
 export const evidence = [];
 export function authorize() { phase.auth++; }
+// Disposable cluster only. Observer queries run outside the timer, in postgres.
+// Never export statement text, bindings, role identifiers or generated database names.
+let observer;
+export async function observeFixture(f) {
+  if(process.env.XPELL_TEST_COUNTS!=='1')return;
+  assert.match(f.db,/^ep73_[a-f0-9]+$/);
+  await f.admin.query('CREATE EXTENSION IF NOT EXISTS pg_stat_statements');
+  observer=async()=> (await f.admin.query(`SELECT
+    coalesce(sum(calls) FILTER (WHERE toplevel),0)::int AS top,
+    coalesce(sum(calls) FILTER (WHERE NOT toplevel),0)::int AS nested,
+    (SELECT dealloc FROM pg_stat_statements_info)::int AS evicted
+    FROM pg_stat_statements WHERE dbid=(SELECT oid FROM pg_database WHERE datname=$1)`,[f.db])).rows[0];
+}
 const labels = [
-  [/pg_terminate_backend/,'terminate'], [/^WITH gate/i,'live-gate'], [/^SELECT set_config/i,'session'], [/^SET /i,'read-only'],
+  [/pg_terminate_backend/,'terminate'], [/^WITH gate.* AS data2,/is,'locked-payload'], [/^WITH gate.* AS data0,/is,'discovery'], [/^WITH gate/i,'live-gate'], [/^SELECT set_config/i,'session'], [/^SET /i,'read-only'],
   [/^BEGIN|^COMMIT|^ROLLBACK/i,'transaction'], [/pg_prepared_xacts/,'isolation'],
   [/pg_stat_activity/,'census'], [/pg_(try_)?advisory|pg_locks/,'ownership'],
   [/^SELECT count\(\*\)/i,'count'], [/^SELECT .* FROM .*"ep_[0-9a-f]+"/i,'records'],
@@ -45,6 +58,7 @@ Pool.prototype.connect=function(...args) {
 };
 export async function measure(name,action,warm=false) {
   assert.equal(phase,undefined);
+  const before=observer && await observer();
   const m=phase={name,auth:0,sql:0,checkouts:0,connects:0,completed:0,errors:0,purpose:{},tags:{}};
   const start=performance.now();
   try {
@@ -60,5 +74,11 @@ export async function measure(name,action,warm=false) {
   } finally {
     m.ms=+(performance.now()-start).toFixed(3);
     evidence.push(m);phase=undefined;
+    if(before){
+      const after=await observer();
+      assert.equal(after.evicted,before.evicted);
+      m.serverTop=after.top-before.top;
+      m.serverNested=after.nested-before.nested;
+    }
   }
 }

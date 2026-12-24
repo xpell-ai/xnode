@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { Client } from 'pg';
 import fs from 'node:fs';
-import { authorize, measure, evidence } from './issue248-meter.mjs';
+import { observeFixture, authorize, measure, evidence } from './issue248-meter.mjs';
 import { ownerFixture } from './postgresql-owner-fixture.mjs';
 import { bindManagedReads, assertManagedReads } from '../dist/index.js';
 
@@ -31,6 +31,7 @@ const record=(entity,id)=>({_entity:entity,_id:id,_expect:null,_create:{_id:id,k
 test.after(()=>{if(process.env.METRICS)fs.writeFileSync(process.env.METRICS,JSON.stringify(evidence))});
 test('multi-entity serializable snapshots with strict ordinary and fenced unit writers',async t=>{
  const f=await measure('startup',()=>setup(t)),unit=await f.bind(),actor=randomUUID();
+ await observeFixture(f);
  assert.equal((await add(f,actor))._ok,true);
  const admit=options(f,16);
  await assert.rejects(bindManagedReads({...admit,_env:'other'}));

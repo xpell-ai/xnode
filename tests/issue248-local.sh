@@ -23,6 +23,9 @@ listen_addresses='127.0.0.1'
 port=$port
 unix_socket_directories='$s'
 CFG
+if [[ "${XPELL_TEST_COUNTS:-}" == 1 ]]; then
+  printf "shared_preload_libraries='pg_stat_statements'\npg_stat_statements.track='all'\n" >>"$s/data/postgresql.conf"
+fi
 cleanup() {
   if [[ -f "$s/data/postmaster.pid" ]]; then pg_ctl -D "$s/data" -m fast -w stop; fi
   if [[ ! -e "$s/data/postmaster.pid" && "$s" == /private/tmp/issue-76-poc248.???????? ]]; then
