@@ -28,6 +28,7 @@ import { PostgreSQLEntityProvider } from "./PostgreSQLEntityProvider.js";
 import { pgError } from "./PostgreSQLValues.js";
 import { getPostgreSQLRuntime } from "./PostgreSQLRuntime.js";
 import type { PostgreSQLOwnerOptions } from "./PostgreSQLOwnership.js";
+import type { ManagedBinding } from "./ManagedReads.js";
 import { aliasHistoricalOwner } from "./EntityHistoricalOwner.js";
 import { openEntityHistoricalImport, type EntityHistoricalImportBinding, type BoundEntityHistoricalImport } from "./EntityHistoricalImport.js";
 import { localUnitError, localUnitHash, localUnitCanonical, freezeLocalUnitData, resolveLocalUnitDurability, resolveLocalUnitCapacity, resolveLocalUnitHashPolicy, validateLocalUnit,
@@ -41,6 +42,13 @@ import {
     resolve_entity_scope_identity,
     type EntityScopeIdentity
 } from "./EntityScope.js";
+
+/** Application bootstrap API. Not an XModule command. */
+export async function bindManagedReads(input: ManagedBinding) {
+    const manager = _x.getModule("entity-manager");
+    if (!(manager instanceof XEntityManager)) throw pgError("PLACEMENT");
+    return manager.admitShared(input);
+}
 
 /** Compose after entity registration. No remote operation provisions this authority. */
 export async function bindEntityLocalUnit(options: EntityLocalUnitBinding): Promise<BoundEntityLocalUnit> {
@@ -247,6 +255,23 @@ export class XEntityManager extends XModule {
             await entry._provider.init();
         }
         return getPostgreSQLRuntime(this._provider_runtime_context._postgresql).acquireStoreOwner(options, identities);
+    }
+
+    async admitShared(input: ManagedBinding) {
+        const providers = new Map<string, PostgreSQLEntityProvider>();
+        const registrations = new Map<string, EntityRegistryEntry>();
+        for (const name of input._entities) {
+            const entry = this.getStoredEntity({ _app_id: input._app_id, _env: input._env, _entity: name });
+            const key = entry._scope_identity._registry_key;
+            if (entry._app_id !== input._app_id || entry._env !== input._env ||
+                entry._physical_identity._logical_entity_id !== name || this.#binding.has(key) ||
+                registrations.has(key) || !(entry._provider instanceof PostgreSQLEntityProvider)) throw pgError("PLACEMENT");
+            registrations.set(key, entry);
+            providers.set(name, entry._provider);
+        }
+        const valid = () => [...registrations].every(([key,entry]) =>
+            this._entities.get(key) === entry && !this.#binding.has(key));
+        return PostgreSQLEntityProvider.admitShared(providers, input, valid);
     }
 
     /** Trusted disposable host only. Not an operation, placement flag or serialized policy. */

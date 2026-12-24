@@ -42,6 +42,8 @@ export class NativePostgreSQLOwner {
     #host: OwnerHost;
     #active = 0;
     #paused = false;
+    #pauseCount = 0;
+    readGeneration() { return this.#pauseCount; }
     #pause?: PostgreSQLWritePause;
     #drained = new Set<() => void>();
     #lost = new Set<() => void>();
@@ -161,6 +163,10 @@ export class NativePostgreSQLOwner {
     }
 
     assertOwned() { if (this.frame._revoked || this.#host._is_closed() || this.#sessionClosed) throw denied(); }
+    lockIdentity() {
+        const key = BigInt.asUintN(64, this.#key);
+        return [(key >> 32n).toString(), (key & 4294967295n).toString()];
+    }
     backendPID() { return (this.#client as Client & { processID: number }).processID; }
     runtimeRole() { return decodeURIComponent(new URL(this.#host._runtime_connection_string).username); }
     async verifyQuarantine() {
@@ -229,7 +235,7 @@ export class NativePostgreSQLOwner {
         })]); } finally { clearTimeout(timer); this.#drained.delete(resolve); }
     }
     async quiesce(): Promise<PostgreSQLWritePause> {
-        this.assertOwned(); if (this.#paused) throw denied(); this.#paused = true;
+        this.assertOwned(); if (this.#paused) throw denied(); this.#paused = true; this.#pauseCount++;
         try { await this.#drain(); await this.probe(); this.assertOwned(); }
         catch (e) { this.revoke(); throw e; }
         const token = Object.freeze({}) as PostgreSQLWritePause; pauses.set(token, this); this.#pause = token; return token;

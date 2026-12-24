@@ -1,3 +1,4 @@
+import { openManagedReads, type ManagedBinding } from "./ManagedReads.js";
 import { randomUUID } from "node:crypto";
 import bcrypt from "bcryptjs";
 import type { PoolClient } from "pg";
@@ -34,6 +35,15 @@ export class PostgreSQLEntityProvider implements EntityProvider {
     }
 
     #namespace = (name: string) => this.#runtime.namespace(this.#identity, name);
+    static async admitShared(providers: Map<string, PostgreSQLEntityProvider>, input: ManagedBinding, valid: () => boolean) {
+        const items = [...providers.values()], first = items[0];
+        if (!first || items.some(p => p.#runtime !== first.#runtime || p.#selected ||
+            !p.#initialized || p.#disposed)) throw pgError("PLACEMENT");
+        const layouts = new Map([...providers].map(([name,p]) => [name, p.#layout]));
+        return openManagedReads(first.#runtime, items.map(p => p.#identity), layouts, first.#namespace,
+            input, () => valid() && items.every(p => p.#initialized && !p.#disposed));
+    }
+
     // One irreversible profile selection per binding, never controlled by entity JSON.
     #selected = false;
     #reader?: ReturnType<PostgreSQLRuntime["reserveFixtureReader"]>;

@@ -95,6 +95,7 @@ export class PostgreSQLRuntime {
     #forced = new WeakSet<PoolClient>();
     #errorHandlers = new WeakMap<PoolClient, () => void>();
     #readPools = new Map<Entry, Promise<void> | Pool>();
+    #shared = new Map<Entry, () => Promise<void>>();
     #owners = new Map<Entry, NativePostgreSQLOwner>();
     #closedEntries = new Set<Entry>();
     #entryClosures = new Map<Entry, Promise<void>>();
@@ -253,13 +254,29 @@ export class PostgreSQLRuntime {
         if (!privilege || privilege.create_schema || privilege.owner) throw pgError("ROLE");
     }
 
+    /** Native control plane only. Keep the strict writer pool and its checks intact. */
+    sharedLifecycle(ids: EntityPhysicalIdentity[], size: number, stop: () => Promise<void>) {
+        const e = this.#entry(ids[0]), c = e.config;
+        const uri = new URL(e.connectionString), config = poolConfiguration(c);
+        if (this.#shared.has(e) || this.#readPools.has(e) || e.admitted || !this.#owners.has(e) ||
+            ids.some(i => this.#entry(i) !== e || i._storage_scope !== "app") ||
+            c._expected_schema_version !== 4 || c._tls._mode !== "verify" || !c._tls._ca_file ||
+            uri.hostname !== "127.0.0.1" || !uri.port || uri.port === "5432" || !/^ep73_[a-f0-9]{16}$/.test(c._database) ||
+            config.connectionString !== e.connectionString || !Number.isInteger(size) || size < 2 || size > 16 ||
+            e.limits.max > 16) throw pgError("CONFIG");
+        this.#shared.set(e, stop);
+        return { writers: e.pool, count: e.limits.max, timeout: e.limits.statement,
+            readers: new Pool({ ...config, max: size, idleTimeoutMillis: 0, application_name: "xpell-managed-v2" }),
+            verify: (client: PoolClient) => this.#verify(client, e) };
+    }
+
     /** One-way reservation, exclusively for the controlled v4 synthetic fixture. */
     reserveFixtureReader(identity: EntityPhysicalIdentity) {
         const entry = this.#entry(identity), config = entry.config, owner = this.#owners.get(entry);
         const policy = owner?.policies.get(identity._physical_identity);
         const endpoint = new URL(entry.connectionString);
         if (!owner || !policy || policy._ordinary_write || policy._unit_write || !owner.frame._incarnation ||
-            this.#placements.size !== 1 || this.#readPools.has(entry) || entry.admitted ||
+            this.#placements.size !== 1 || this.#shared.has(entry) || this.#readPools.has(entry) || entry.admitted ||
             identity._storage_scope !== "app" || identity._logical_entity_id !== "reference" ||
             config._expected_schema_version !== 4 || config._tls._mode !== "verify" ||
             endpoint.hostname !== "127.0.0.1" || !endpoint.port || endpoint.port === "5432" ||
@@ -371,7 +388,7 @@ export class PostgreSQLRuntime {
         const closing = Promise.resolve().then(async () => {
             let timer: ReturnType<typeof setTimeout> | undefined;
             try {
-                await Promise.race([Promise.all([e.pool.end(), this.#closeReader(e)]), new Promise<never>((_, reject) => { timer = setTimeout(() => {
+                await Promise.race([Promise.all([e.pool.end(), this.#closeReader(e), this.#shared.get(e)?.()]), new Promise<never>((_, reject) => { timer = setTimeout(() => {
                     for (const c of e.clients) this.#destroy(e, c);
                     reject(pgError("DRAIN_TIMEOUT"));
                 }, e.limits.drain); })]);

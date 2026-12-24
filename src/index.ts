@@ -203,3 +203,6 @@ export type {
   XpellFileScopeContext,
 } from "@xpell/file-service/server";
 export type { XpellResolvedFileV1 } from "@xpell/file-service/server";
+
+export { bindManagedReads } from "./XEntityManager/XEntityManager.js";
+export { assertManagedReads, type ManagedReads, type ManagedBinding, type ReadGroup, type ReadSnapshot } from "./XEntityManager/ManagedReads.js";
