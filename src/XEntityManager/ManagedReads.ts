@@ -358,6 +358,10 @@ export async function openManagedReads(runtime: PostgreSQLRuntime, ids: EntityPh
             _groups:24,_rows:512,_statements:2,_leases:1,_order:"native-c-null-first-asc",
             _features:Object.freeze(["scoped_read","exact_page","grouped_sets","statement_snapshot","bounded_evidence",
                 ...(renewable?["fenced-pool/1"]:[]),"typed_failure","paired_read","managed_generation","locked-read/1"]) }) });
+    // All admission leases have been returned. A pause here would retire
+    // the generation just captured. Recheck before issuing the handle.
+    try { await owner.verifyReadiness(); check(); }
+    catch (error) { await close(); throw error; }
     issued.add(handle);
     return handle;
 }

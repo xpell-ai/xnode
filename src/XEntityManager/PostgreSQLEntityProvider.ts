@@ -166,6 +166,11 @@ export class PostgreSQLEntityProvider implements EntityProvider {
         } finally { leave(); this.#busy = false; }
     }
 
+    /** Recheck without resetting registration or changing the selected provider profile. */
+    async verifyOwnerLayout() {
+        if (!this.#initialized || this.#disposed || this.#selected) throw pgError("NOT_READY");
+        await this.#runtime.transaction(this.#identity, false, client => verifyEntitySchema(client, this.#namespace, this.#layout));
+    }
     async init() {
         if (this.#selected) throw pgError("UNAVAILABLE");
         this.#initialized = false;

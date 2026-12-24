@@ -243,7 +243,10 @@ export class XEntityManager extends XModule {
         if (!options || ["_app_id","_connection","_entities","_env","_owner_connection_string_env"].some(k=>!Object.hasOwn(options,k)) ||
             Object.keys(options).some(k=>!["_app_id","_connection","_entities","_env","_owner_connection_string_env","_restore_verification_only","_restore_source"].includes(k)) ||
             options._restore_verification_only!==undefined&&options._restore_verification_only!==true) throw pgError("CONFIG");
+        // Capture the trusted policy before any asynchronous verification.
+        options = { ...options, _entities: options._entities.map(p => ({ ...p })) };
         await this.assertPostgreSQLReady();
+        const registrations = new Map<string, { entry: EntityRegistryEntry; hash: string }>();
         const identities: EntityPhysicalIdentity[] = [], seen = new Set<string>();
         for (const policy of options._entities) {
             const entry = this.getStoredEntity({ _app_id: options._app_id, _env: options._env, _entity: policy._entity });
@@ -252,9 +255,29 @@ export class XEntityManager extends XModule {
                 identity._logical_entity_id !== policy._entity || entry._app_id !== options._app_id || entry._env !== options._env ||
                 seen.has(identity._physical_identity)) throw pgError("PLACEMENT");
             seen.add(identity._physical_identity); identities.push(identity);
+            registrations.set(policy._entity, { entry, hash: localUnitHash(entry._definition) });
             await entry._provider.init();
         }
-        return getPostgreSQLRuntime(this._provider_runtime_context._postgresql).acquireStoreOwner(options, identities);
+        const runtime = getPostgreSQLRuntime(this._provider_runtime_context._postgresql);
+        const check = () => {
+            if (runtime !== getPostgreSQLRuntime(this._provider_runtime_context._postgresql)) throw pgError("NOT_READY");
+            for (const [name, { entry, hash }] of registrations) {
+                const current = this.getStoredEntity({ _app_id: options._app_id, _env: options._env, _entity: name });
+                if (current !== entry || localUnitHash(current._definition) !== hash) throw pgError("NOT_READY");
+            }
+        };
+        return runtime.acquireStoreOwner(options, identities, {
+            check,
+            verify: async () => {
+                check();
+                for (const { entry } of registrations.values()) {
+                    if (!(entry._provider instanceof PostgreSQLEntityProvider)) throw pgError("PLACEMENT");
+                    await entry._provider.verifyOwnerLayout();
+                }
+                check();
+            },
+            appendOnly: name => registrations.get(name)!.entry._definition._storage?._append_only === true
+        });
     }
 
     async admitShared(input: ManagedBinding) {

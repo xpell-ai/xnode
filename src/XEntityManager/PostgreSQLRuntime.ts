@@ -5,7 +5,7 @@ import { Pool, type PoolClient, type PoolConfig } from "pg";
 import type { EntityPhysicalIdentity, EntityStorageScope } from "./EntityProvider.js";
 import { resolve_entity_scope_identity } from "./EntityScope.js";
 import { canonicalJSON, definitionDigest, digest, pgError, quote, physicalTableNames } from "./PostgreSQLValues.js";
-import type { NativePostgreSQLOwner, PostgreSQLOwnerOptions } from "./PostgreSQLOwnership.js";
+import type { NativePostgreSQLOwner, PostgreSQLOwnerOptions, OwnerRegistration } from "./PostgreSQLOwnership.js";
 
 export type PostgreSQLConnectionOptions = {
     _connection_string_env: string; _database: string; _schema: string; _expected_store_id: string;
@@ -170,7 +170,9 @@ export class PostgreSQLRuntime {
     requiredEntityIdentities() { return [...this.#placements.keys()]; }
 
     /** Native manager bridge. Never present on the public runtime handle. */
-    async acquireStoreOwner(options: PostgreSQLOwnerOptions, identities: readonly EntityPhysicalIdentity[]) {
+    async acquireStoreOwner(options: PostgreSQLOwnerOptions, identities: readonly EntityPhysicalIdentity[], registration?: OwnerRegistration) {
+        // The raw recovery controller has no application registrations.
+        if (!registration && !options._restore_verification_only && !options._restore_source) throw pgError("NOT_READY");
         const entry = this.#entries.get(options._connection);
         if (!entry || this.#closed || this.#closedEntries.has(entry) || this.#owners.has(entry) || this.#ownerAcquiring.has(entry) ||
             !identities.length || identities.some(i => this.#entry(i) !== entry) ||
@@ -179,7 +181,13 @@ export class PostgreSQLRuntime {
         const attempt = Promise.resolve().then(async () => {
             const { NativePostgreSQLOwner } = await import("./PostgreSQLOwnership.js");
             const owner = await NativePostgreSQLOwner.acquire({ _runtime: this, _connection: entry.config, _identities: identities,
-                _runtime_connection_string: entry.connectionString,
+                _runtime_connection_string: entry.connectionString, _registration: registration,
+                _verify_runtime: async () => this.withClient(identities[0], async client => {
+                    const actual = (await client.query("SELECT current_user AS role, session_user AS login")).rows[0];
+                    if (actual.role !== decodeURIComponent(new URL(entry.connectionString).username) ||
+                        actual.login !== actual.role) throw pgError("ROLE");
+                }),
+                _table: identity => this.physicalTable(identity),
                 _is_closed: () => this.#closed || this.#closedEntries.has(entry),
                 _drain_close: () => this.#closeEntry(entry) }, options);
             if (this.#closed || this.#closedEntries.has(entry)) { owner.revoke(); await owner.closeSession(); throw pgError("UNAVAILABLE"); }
