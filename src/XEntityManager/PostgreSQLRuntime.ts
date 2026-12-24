@@ -101,6 +101,8 @@ export class PostgreSQLRuntime {
     #forced = new WeakSet<PoolClient>();
     #errorHandlers = new WeakMap<PoolClient, () => void>();
     #readPools = new Map<Entry, Promise<void> | Pool>();
+    #renewable = new WeakSet<Entry>();
+    #connected = new WeakMap<Entry, Set<number>>();
     #shared = new Map<Entry, () => Promise<void>>();
     #owners = new Map<Entry, NativePostgreSQLOwner>();
     #closedEntries = new Set<Entry>();
@@ -129,7 +131,11 @@ export class PostgreSQLRuntime {
                     entry = { config, limits, pool: new Pool(poolConfig), admitted: 0, clients: new Set(), idleFailures: 0,
                         connectionString: poolConfig.connectionString! };
                     const owned = entry;
-                    owned.pool.on("error", () => { owned.idleFailures++; this.#owners.get(owned)?.revoke(); });
+                    const connected = new Set<number>();
+                    this.#connected.set(owned, connected);
+                    owned.pool.on("connect", c => connected.add((c as any).processID));
+                    owned.pool.on("remove", c => connected.delete((c as any).processID));
+                    owned.pool.on("error", () => { owned.idleFailures++; if (!this.#renewable.has(owned)) this.#owners.get(owned)?.revoke(); });
                     physical.set(key, entry);
                     storeIdentities.add(config._expected_store_id);
                 }
@@ -269,18 +275,20 @@ export class PostgreSQLRuntime {
     }
 
     /** Native control plane only. Keep the strict writer pool and its checks intact. */
-    sharedLifecycle(ids: EntityPhysicalIdentity[], size: number, stop: () => Promise<void>) {
+    sharedLifecycle(ids: EntityPhysicalIdentity[], size: number, stop: () => Promise<void>, renewable = false) {
         const e = this.#entry(ids[0]), c = e.config;
         const uri = new URL(e.connectionString), config = poolConfiguration(c);
         if (this.#shared.has(e) || this.#readPools.has(e) || e.admitted || !this.#owners.has(e) ||
             ids.some(i => this.#entry(i) !== e || i._storage_scope !== "app") ||
             c._expected_schema_version !== 4 || c._tls._mode !== "verify" || !c._tls._ca_file ||
-            uri.hostname !== "127.0.0.1" || !uri.port || uri.port === "5432" || !/^ep73_[a-f0-9]{16}$/.test(c._database) ||
+            (renewable ? (size!==2 || e.limits.max>2) :
+              (uri.hostname !== "127.0.0.1" || !uri.port || uri.port === "5432" || !/^ep73_[a-f0-9]{16}$/.test(c._database))) ||
             config.connectionString !== e.connectionString || !Number.isInteger(size) || size < 2 || size > 16 ||
             e.limits.max > 16) throw pgError("CONFIG");
         this.#shared.set(e, stop);
-        return { writers: e.pool, count: e.limits.max, timeout: e.limits.statement,
-            readers: new Pool({ ...config, max: size, idleTimeoutMillis: 0, application_name: "xpell-managed-v2" }),
+        if (renewable) this.#renewable.add(e);
+        return { schema:c._schema, connected:this.#connected.get(e)!, writers: e.pool, count: e.limits.max, timeout: e.limits.statement,
+            readers: renewable ? e.pool : new Pool({ ...config, max: size, idleTimeoutMillis: 0, application_name: "xpell-managed-v2" }),
             verify: (client: PoolClient) => this.#verify(client, e) };
     }
 

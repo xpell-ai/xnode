@@ -1,3 +1,4 @@
+import {readBoundary} from "./PostgreSQLReadBoundary.js";
 import { randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
 import type { EntityPhysicalIdentity, EntityProviderFindOptions } from "./EntityProvider.js";
@@ -10,8 +11,8 @@ import { exactCount, orderSQL, pageOptions, whereSQL } from "./PostgreSQLQuery.j
 
 export type ManagedBinding = {
     _app_id: string; _env: string; _entities: readonly string[]; _owner_context: EntityLocalUnitOwnerContext;
-    _readers: number; _exclude: () => Promise<void>;
-};
+    _readers: number;
+} & ({_lifecycle:"fenced-pool/1"; _exclude?:never} | {_lifecycle?:never; _exclude: () => Promise<void>});
 export type ReadGroup = {
     _name: string; _entity: string; _max: number;
     /** AND of equality sets. Values are :parameter or an earlier group's scalar column. */
@@ -45,21 +46,33 @@ const decode = (l: PGLayout, row: Row) => {
 export async function openManagedReads(runtime: PostgreSQLRuntime, ids: EntityPhysicalIdentity[],
     layouts: Map<string,PGLayout>, ns: (table: string) => string, input: ManagedBinding, valid: () => boolean) {
     const owner = resolvePostgreSQLOwner(input._owner_context, runtime, ids)!;
-    if (!owner?.frame._incarnation || owner.frame._read_only || typeof input._exclude !== "function" ||
+    const renewable = input._lifecycle === "fenced-pool/1";
+    if (!owner?.frame._incarnation || owner.frame._read_only || (renewable ? input._exclude !== undefined : typeof input._exclude !== "function" || input._lifecycle !== undefined) ||
         ids.length < 2 || ids.length > 40) throw pgError("CONFIG");
     const cycle = owner.readGeneration();
     const generation = randomUUID(), frame = owner.frame, size = input._readers;
     let active = false, closing: Promise<void> | undefined, busy = 0;
     const admitted = new Set<PoolClient>();
+    let drained:(()=>void)|undefined;
     const close = (): Promise<void> => {
         active = false;
-        return closing ??= Promise.resolve().then(() => readers.end());
+        // With the shared pool, only the runtime owns physical shutdown.
+        // Drain in-flight reads before acknowledging handle closure.
+        return closing ??= renewable ? new Promise<void>(done=>{
+            if(!busy)done();else drained=done;
+        }) : Promise.resolve().then(() => readers.end());
     };
-    const { readers, writers, count, verify, timeout } = runtime.sharedLifecycle(ids, size, close);
+    const { readers, writers, count, verify, timeout, schema, connected } = runtime.sharedLifecycle(ids, size, close, renewable);
     const lost = () => { void close(); };
-    readers.on("error", lost);
-    readers.on("remove", lost);
-    writers.on("remove", lost);
+    const readerPids = new Set<number>();
+    readers.on("connect", c => readerPids.add(pid(c)));
+    readers.on("remove", c => {
+        readerPids.delete(pid(c));
+        admitted.delete(c);
+        if (!renewable) lost();
+    });
+    readers.on("error", () => { if (!renewable) lost(); });
+    if (!renewable) writers.on("remove", lost);
     owner.handle.onLost(lost);
     const layout = (name: string) => {
         const l = layouts.get(name);
@@ -71,6 +84,20 @@ export async function openManagedReads(runtime: PostgreSQLRuntime, ids: EntityPh
         owner.finalCheck();
     };
     const roster: number[] = [owner.backendPID()];
+    const stamp = readBoundary(schema, ns);
+    let witness = "";
+    const boundary = renewable ? `
+            AND d.datallowconn AND r.rolcanlogin
+            AND has_database_privilege(current_user,d.oid,'CONNECT')
+            AND NOT has_database_privilege(current_user,d.oid,'CREATE,TEMP')
+            AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member=r.oid)
+            AND NOT EXISTS (SELECT FROM pg_stat_activity a WHERE a.datid=d.oid AND a.usename=current_user
+              AND NOT (a.pid=ANY(ARRAY(SELECT jsonb_array_elements_text($7::jsonb->'sessions')::int))))
+            AND EXISTS (SELECT FROM pg_stat_ssl WHERE pid=pg_backend_pid() AND ssl)
+            AND ${stamp}=($7::jsonb->>'stamp')` : `
+            AND NOT d.datallowconn AND NOT r.rolcanlogin
+            AND NOT EXISTS (SELECT FROM pg_roles WHERE oid=d.datdba AND rolcanlogin)
+            AND (SELECT array_agg(pid ORDER BY pid) FROM pg_stat_activity WHERE datid=d.oid)=$7::int[]`;
     const gate = `WITH gate AS MATERIALIZED (
         SELECT EXISTS (SELECT FROM ${ns("ep_store_instance")} i
           JOIN ${ns("ep_fence")} f USING (store_id)
@@ -79,10 +106,9 @@ export async function openManagedReads(runtime: PostgreSQLRuntime, ids: EntityPh
           WHERE i.singleton AND i.lifecycle='active' AND i.store_id=$1 AND i.incarnation=$2
             AND f.singleton AND f.required AND f.owner_id=$3 AND f.epoch=$4
             AND current_user=$5 AND session_user=current_user AND pg_backend_pid()=$6
-            AND NOT d.datallowconn AND NOT r.rolcanlogin AND NOT r.rolsuper AND NOT r.rolcreaterole
+            AND NOT r.rolsuper AND NOT r.rolcreaterole
             AND NOT r.rolcreatedb AND NOT r.rolreplication AND NOT r.rolbypassrls
-            AND NOT EXISTS (SELECT FROM pg_roles WHERE oid=d.datdba AND rolcanlogin)
-            AND (SELECT array_agg(pid ORDER BY pid) FROM pg_stat_activity WHERE datid=d.oid)=$7::int[]
+            ${boundary}
             AND EXISTS (SELECT FROM pg_locks WHERE locktype='advisory' AND pid=$8
               AND classid=$9::oid AND objid=$10::oid AND objsubid=1 AND granted)
             AND current_setting('transaction_isolation')='serializable'
@@ -91,21 +117,26 @@ export async function openManagedReads(runtime: PostgreSQLRuntime, ids: EntityPh
             AND current_setting('fsync')='on' AND current_setting('full_page_writes')='on'
             FOR SHARE OF f) AS ok)`;
     const proof = (client: PoolClient) => [frame._store_id,frame._incarnation,frame._owner_id,frame._epoch,
-        owner.runtimeRole(),pid(client),roster,owner.backendPID(),...owner.lockIdentity()];
+        owner.runtimeRole(),pid(client),renewable ? JSON.stringify({stamp:witness,sessions:[...connected,...readerPids]}) : roster,owner.backendPID(),...owner.lockIdentity()];
     const all: PoolClient[] = [];
     try {
-        for (const [pool,n] of [[writers,count],[readers,size]] as const) {
+        for (const [pool,n] of [[writers,count],[readers,renewable?0:size]] as const) {
             for (let i=0; i<n; i++) {
                 const client = await pool.connect();
                 all.push(client);
-                client.once("error",lost);
+                if (!renewable) client.once("error",lost);
                 if (!(client as any).connection.stream.authorized || client.getTransactionStatus() !== "I") throw pgError("ROLE");
                 roster.push(pid(client));
                 if (pool === readers) admitted.add(client);
             }
         }
         roster.sort((a,b) => a-b);
-        await input._exclude();
+        if (!renewable) await input._exclude();
+        else {
+            await verify(all[0]);
+            witness=(await all[0].query("SELECT "+stamp+" AS value")).rows[0].value;
+            if(!/^[0-9a-f]{64}$/.test(witness))throw pgError("ROLE");
+        }
         for (const client of all) {
             await verify(client);
             if (admitted.has(client)) {
@@ -123,6 +154,8 @@ export async function openManagedReads(runtime: PostgreSQLRuntime, ids: EntityPh
             if (!rights.readable || rights.mutable !== !l._append_only || rights.removable !== !l._append_only)
                 throw pgError("ROLE");
         }
+        if (renewable && (await first.query("SELECT "+stamp+" AS value")).rows[0].value!==witness)
+            throw pgError("SCHEMA_MISMATCH");
         await owner.probe();
         if (closing || !valid()) throw pgError("UNAVAILABLE");
         owner.finalCheck();
@@ -143,15 +176,27 @@ export async function openManagedReads(runtime: PostgreSQLRuntime, ids: EntityPh
         const leave = owner.enter(false);
         busy++;
         let c: PoolClient | undefined, poisoned = false;
+        let fault=false;
+        const onError=()=>{fault=true;};
         try {
             c = await readers.connect();
             const client = c;
+            client.on("error",onError);
+            if(renewable && !admitted.has(client)){
+                poisoned=true;
+                if(!(client as any).connection.stream.authorized || client.getTransactionStatus()!=="I")throw pgError("ROLE");
+                await verify(client);
+                await client.query("SET default_transaction_isolation='serializable'");
+                validate();
+                admitted.add(client);
+                poisoned=false;
+            }
             const query: Query = async (sql,values) => {
                 validate();
                 poisoned = true;
-                if (!admitted.has(client) || client.getTransactionStatus() !== "I") throw pgError("UNAVAILABLE");
+                if (fault || !admitted.has(client) || client.getTransactionStatus() !== "I") throw pgError("UNAVAILABLE");
                 const result = await client.query(gate+sql,[...proof(client),...values]);
-                if (client.getTransactionStatus() !== "I" || result.command !== "SELECT" ||
+                if (fault || client.getTransactionStatus() !== "I" || result.command !== "SELECT" ||
                     result.rows.length !== 1 || result.rows[0].ok !== true) throw pgError("UNAVAILABLE");
                 poisoned = false;
                 validate();
@@ -161,9 +206,9 @@ export async function openManagedReads(runtime: PostgreSQLRuntime, ids: EntityPh
             validate();
             return result;
         } catch (err) {
-            if (poisoned || !c) lost();
+            if ((!renewable && (poisoned || !c)) || (poisoned && !fault)) lost();
             throw sanitizedPGError(err);
-        } finally { c?.release(poisoned); busy--; leave(); }
+        } finally { c?.off("error",onError); c?.release(poisoned||fault); busy--; leave(); if(!busy)drained?.(); }
     }
 
     function read(name: string, kind: "get"|"count"|"page", filter: Row, page: EntityProviderFindOptions = {},
@@ -312,7 +357,7 @@ export async function openManagedReads(runtime: PostgreSQLRuntime, ids: EntityPh
             _incarnation:frame._incarnation,_role:owner.runtimeRole(),_readers:size,_bytes:maxBytes,
             _groups:24,_rows:512,_statements:2,_leases:1,_order:"native-c-null-first-asc",
             _features:Object.freeze(["scoped_read","exact_page","grouped_sets","statement_snapshot","bounded_evidence",
-                "typed_failure","paired_read","managed_generation","locked-read/1"]) }) });
+                ...(renewable?["fenced-pool/1"]:[]),"typed_failure","paired_read","managed_generation","locked-read/1"]) }) });
     issued.add(handle);
     return handle;
 }

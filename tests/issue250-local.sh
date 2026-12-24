@@ -47,4 +47,4 @@ const marker={_purpose:'issue76-postgresql-qualification',_version:1,pid,cluster
 fs.writeFileSync(socket+'/fixture-identity.json',JSON.stringify(marker));
 console.log('FIXTURE',port,marker.version,marker.binary_sha256);
 JS
-node ../router/server/test/Issue250.local.mjs
+if [[ "${NATIVE250:-}" = 1 ]]; then node --import ./tests/postgresql-network-guard.mjs --test --test-concurrency=1 tests/issue250.test.mjs; elif [[ "${SETTLE250:-}" = 1 ]]; then node --import ./tests/postgresql-network-guard.mjs ../router/server/test/Issue250.settlement.mjs; else node ../router/server/test/Issue250.local.mjs; fi
