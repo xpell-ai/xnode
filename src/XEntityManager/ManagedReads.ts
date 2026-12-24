@@ -103,7 +103,7 @@ export async function openManagedReads(runtime: PostgreSQLRuntime, ids: EntityPh
           JOIN ${ns("ep_fence")} f USING (store_id)
           JOIN pg_database d ON d.datname=current_database()
           JOIN pg_roles r ON r.rolname=current_user
-          WHERE i.singleton AND i.lifecycle='active' AND i.store_id=$1 AND i.incarnation=$2
+          WHERE i.singleton AND ${renewable?"((i.lifecycle='active' AND i.origin IS NULL) OR (i.lifecycle='admitted' AND i.origin IS NOT NULL))":"i.lifecycle='active'"} AND i.store_id=$1 AND i.incarnation=$2
             AND f.singleton AND f.required AND f.owner_id=$3 AND f.epoch=$4
             AND current_user=$5 AND session_user=current_user AND pg_backend_pid()=$6
             AND NOT r.rolsuper AND NOT r.rolcreaterole

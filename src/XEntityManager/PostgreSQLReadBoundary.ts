@@ -17,6 +17,7 @@ export function readBoundary(schema: string, ns:(table:string)=>string) {
         (SELECT json_agg(a ORDER BY identity_hash) FROM ${ns("ep_entities")} a),
         (SELECT json_agg(a ORDER BY version) FROM ${ns("ep_migrations")} a),
         (SELECT json_agg(a ORDER BY singleton) FROM ${ns("ep_restore_admission")} a),
+        (SELECT json_agg(a ORDER BY singleton) FROM ${ns("ep_store_instance")} a),
         (SELECT json_agg(o ORDER BY oid) FROM objects o),
         (SELECT json_agg(ROW(a.attrelid,a.attnum,a.attname,a.atttypid,a.atttypmod,a.attcollation,a.attnotnull,
           a.attidentity,a.attgenerated,a.attisdropped,a.attacl,a.atthasdef) ORDER BY a.attrelid,a.attnum)
