@@ -1,3 +1,4 @@
+import { catalogFingerprints } from "./PostgreSQLCatalog.js";
 import type { Client } from "pg";
 import { canonicalJSON, digest, pgError } from "./PostgreSQLValues.js";
 import { pgNamespace, poolConfiguration, type PostgreSQLConnectionOptions } from "./PostgreSQLRuntime.js";
@@ -41,8 +42,7 @@ END $guard$`,
 }
 export const recoveryChecksum = digest(canonicalJSON(recoveryDDL("_xpell_schema")));
 export async function recoveryDescription(client: SQL, schema: string) {
-    const { fingerprint } = await import("./PostgreSQLSchema.js");
-    return "recovery-v1:" + digest(canonicalJSON(await Promise.all(RECOVERY_TABLES.map(t => fingerprint(client as any, schema, t)))));
+    return "recovery-v1:" + digest(canonicalJSON(await catalogFingerprints(client, schema, RECOVERY_TABLES)));
 }
 export async function verifyRecoveryStructure(client: SQL, schema: string) {
     const rows = (await client.query(`SELECT checksum,description FROM ${pgNamespace(schema,"ep_migrations")} WHERE version=4`)).rows;

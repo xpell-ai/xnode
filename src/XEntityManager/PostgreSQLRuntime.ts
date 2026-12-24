@@ -241,15 +241,23 @@ export class PostgreSQLRuntime {
     async #verify(client: PoolClient, entry: Entry) {
         const c = entry.config, l = entry.limits;
         await client.query("SELECT set_config('search_path','pg_catalog',false), set_config('TimeZone','UTC',false), set_config('synchronous_commit','on',false), set_config('statement_timeout',$1,false), set_config('lock_timeout',$2,false), set_config('idle_in_transaction_session_timeout',$3,false)", [String(l.statement), String(l.lock), String(l.idleTransaction)]);
-        const settings = (await client.query("SELECT current_setting('server_version_num') AS version, current_setting('server_encoding') AS encoding, current_setting('fsync') AS fsync, current_setting('full_page_writes') AS full_pages, current_setting('synchronous_commit') AS synchronous, r.rolsuper,r.rolcreatedb,r.rolcreaterole,r.rolreplication,r.rolbypassrls FROM pg_roles r WHERE r.rolname=current_user")).rows[0];
+        // Keep role admission ahead of ep_store. A missing SELECT grant must
+        // not mask a role or durability violation on the same checkout.
+        const settings = (await client.query(`SELECT current_setting('server_version_num') AS version,
+            current_setting('server_encoding') AS encoding, current_setting('fsync') AS fsync,
+            current_setting('full_page_writes') AS full_pages, current_setting('synchronous_commit') AS synchronous,
+            r.rolsuper,r.rolcreatedb,r.rolcreaterole,r.rolreplication,r.rolbypassrls,
+            has_database_privilege(current_user,current_database(),'CREATE,TEMP') AS unsafe
+            FROM pg_roles r WHERE r.rolname=current_user`)).rows[0];
         if (settings.version !== "170012" || settings.encoding !== "UTF8" || settings.fsync !== "on" || settings.full_pages !== "on" || settings.synchronous !== "on") throw pgError("DURABILITY");
-        if ([settings.rolsuper, settings.rolcreatedb, settings.rolcreaterole, settings.rolreplication, settings.rolbypassrls].some(Boolean)) throw pgError("ROLE");
-        if ((await client.query("SELECT has_database_privilege(current_user,current_database(),'CREATE,TEMP') AS unsafe")).rows[0].unsafe) throw pgError("ROLE");
-        const meta = (await client.query(`SELECT store_id, schema_version, inventory_sha256 FROM ${pgNamespace(c._schema, "ep_store")} WHERE singleton=TRUE`)).rows;
+        if ([settings.rolsuper, settings.rolcreatedb, settings.rolcreaterole, settings.rolreplication, settings.rolbypassrls, settings.unsafe].some(Boolean)) throw pgError("ROLE");
+        const meta = (await client.query(`SELECT s.store_id, s.schema_version, s.inventory_sha256, n.oid AS namespace_id,
+            has_schema_privilege(current_user,n.oid,'CREATE') AS create_schema, pg_has_role(current_user,n.nspowner,'MEMBER') AS owner
+            FROM ${pgNamespace(c._schema, "ep_store")} s LEFT JOIN pg_namespace n ON n.nspname=$1
+            WHERE s.singleton=TRUE`, [c._schema])).rows;
         if (meta.length !== 1 || meta[0].store_id !== c._expected_store_id || meta[0].schema_version !== (c._expected_schema_version ?? 1)
             || meta[0].inventory_sha256 !== c._expected_inventory_sha256) throw pgError("STORE_IDENTITY");
-        const privilege = (await client.query("SELECT has_schema_privilege(current_user,$1,'CREATE') AS create_schema, pg_has_role(current_user,n.nspowner,'MEMBER') AS owner FROM pg_namespace n WHERE n.nspname=$1", [c._schema])).rows[0];
-        if (!privilege || privilege.create_schema || privilege.owner) throw pgError("ROLE");
+        if (!meta[0].namespace_id || meta[0].create_schema !== false || meta[0].owner !== false) throw pgError("ROLE");
     }
 
     async #checkout(entry: Entry, attempt: CheckoutAttempt) {
