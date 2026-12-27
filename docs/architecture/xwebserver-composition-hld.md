@@ -1,8 +1,8 @@
 # XNode 2.2.1 — Native XWebServer Composition (HLD)
 
-> **Review Candidate — Not Approved** · 2026-12-27 · AIME Ops [#269](https://github.com/AimeVerse/aime-operations/issues/269) · Investigation [#268](https://github.com/AimeVerse/aime-operations/issues/268#issuecomment-8126672867)
+> **Design approved by Tamir — D1 conditional on exact base verification** · 2026-12-27 · AIME Ops [#269](https://github.com/AimeVerse/aime-operations/issues/269) · Investigation [#268](https://github.com/AimeVerse/aime-operations/issues/268#issuecomment-8126672867)
 >
-> Architecture: Echo / Tamir review. Future implementer: Gordy Cloud. This is a design contract, not an implementation or a release approval. Read with [Detailed Design](xwebserver-composition-detailed-design.md).
+> Architecture: Echo / Tamir review. Future implementer: Gordy Cloud. This is the approved design direction following the Cloud review; D1 XNode-only implementation is authorized under #269 once its exact base is verified. D2 and later remain separately gated. No release approval. Read with [Detailed Design](xwebserver-composition-detailed-design.md).
 
 ## 1. Decision in one minute (revised after Tamir review)
 
@@ -75,7 +75,7 @@ The review is anchored to sources available in Git, not a claim that an unpublis
 | Native Router precedent | [ConsolePersistence.ts](https://github.com/AimeVerse/xai-router/blob/1214c35afcab7ac007e3378c3c6082595aa24c8b/server/src/runtime/ConsolePersistence.ts#L157-L193) | Native XNode hosts an isolated PostgreSQL Console. The existing precedent is useful but does not prove full profile parity. |
 | Existing broader host design | [15171cc3](https://github.com/xpell-ai/xnode/blob/15171cc342e6e10525317d1cb23bbdaa3f6b2d15/docs/architecture/xnode-host-composition-design.md) | A separate historical proposal to extract a minimal package. We agree with one host implementation and explicit composition; package extraction is **not** part of #269. |
 
-The exact Gordy 2.2.1 integration branch was not verified by remote branch lookup. A 2.2.1 candidate for TLS work exists, but its ownership and scope are different. This docs-only review branch is anchored to verified main; Gordy must compare/rebase the design against his actual selected 2.2.1 baseline before implementation. The sealed #264 npm 2.2.0-rc.1 package is not asserted to be the same as these Git sources.
+Cloud source validation [HANDOFF](https://github.com/AimeVerse/aime-operations/issues/269#issuecomment-8127467307) verified TLS candidate be372ec2b6be, verification candidate a91abe06f593, combined dd889c3be248 and later Stage custody a7926fb9d7a8 (includes provider registry, managed-read exports and stricter writer admission). The exact Gordy 2.2.1 integration branch was not verified by remote branch lookup or Cloud's older checkout. A 2.2.1 candidate for TLS work exists, but its ownership and scope are different. This docs-only review branch is anchored to verified main; Gordy must compare/rebase the design against his actual selected 2.2.1 baseline before implementation, recording exact ref, SHA/tree, ancestry, worktree/concurrent changes and SDK receipt. Preserve the selected lineage's provider-registry wiring, managed-read exports and graph PostgreSQL readiness checks as applicable; no rollback or loss of these capabilities. The sealed #264 npm 2.2.0-rc.1 package is not asserted to be the same as these Git sources.
 
 ## 3. Responsibilities (UML component/class view)
 
@@ -154,13 +154,13 @@ sequenceDiagram
     S-->>C: admission evidence
     C->>C: load Router / auth / financial services
     C->>N: startWeb(optional admission, upgrade contributor)
-    N->>W: build pre + native + existing route stack
+    N->>W: load Router early stack; install native defaults
     W->>W: create server; track resources
-    W->>P: register scoped upgrade hooks before bind
+    W->>P: register one scoped upgrade dispatcher before bind
     W->>C: assertAdmission (before listen)
     W->>P: listen once
     W->>C: assertAdmission (after listen)
-    W-->>C: effective address; listener ready
+    W-->>C: actual bound address after all binds/admission
     C->>C: enable domain readiness
     Note over C,P: Existing Router auth and store gates apply to requests
     C->>C: owner lost / stop: readiness false
@@ -170,11 +170,11 @@ sequenceDiagram
     N->>N: release owned runtime resources
 ```
 
-There is no socket during module initialization or maintenance. Admission and request authorization are different: TCP bind does not confer authorization on any command. On owner loss Router immediately denies privileged work via its existing readiness policy; stop/rollback behavior follows existing profile policy rather than inventing automatic recovery.
+In the deferred path there is no socket during module initialization or maintenance. `server:started`/`start()` completion means graph readiness; `startWeb()` completion means listener readiness after all configured binds, final admission and actual address readback. Preserve TLS selection and redirect semantics. Concurrent bind failure/stop share one teardown, preserving the primary error and collecting cleanup failures. Admission and request authorization are different: TCP bind does not confer authorization on any command. On owner loss Router immediately denies privileged work via its existing readiness policy; stop/rollback behavior follows existing profile policy rather than inventing automatic recovery.
 
 ## 5. Choices and non-goals
 
-**No global route suppression.** The built-in native HTTP stack remains available. Route contributors at an earlier phase are needed for raw-body processing and Router's ingress policy. Its legacy public surface is an application-level contract, not a generic XWebServer restriction. An app may allow native features where it wants them; for this migration, compare exact positive and negative routes (including native default auth/MCP/upload) and retain Router's existing allowlist. If any conflict cannot be addressed by the existing contributor mechanism and the new pre phase, raise it for review rather than disable the native stack or broaden exposure.
+**No global route suppression.** The built-in native HTTP stack remains available. Route contributors at an earlier phase are needed for raw-body processing and Router's ingress policy. Its legacy public surface is an application-level contract, not a generic XWebServer restriction. For Router specifically, mount its existing profile guard, Stage/local assets (in their exact profile-dependent order), raw webhook ahead of parsing, scoped REST and terminal 404 entirely in the early contributor. The built-in stack remains installed underneath and reachable in ordinary XNode consumers; Router's own terminal handler preserves its previously closed surface. Compare exact positive/negative routes including native default auth/MCP/upload, malformed media and HEAD/assets. For upgrades, one dispatcher per listener in D1: native OR scoped app gateway, not simultaneous independent WS handlers on different paths; Stage Host/Origin and transport gate must run inside the actual upgrade handoff. Multi-gateway dispatch is outside scope. If any conflict cannot be addressed by the existing contributor mechanism and the new pre phase, raise it for review rather than disable the native stack or broaden exposure.
 
 
 | Option | Result |
@@ -194,19 +194,19 @@ There is no socket during module initialization or maintenance. Admission and re
 
 | Gate | Deliverable | Authority |
 |---|---|---|
-| D0 | HLD and Detailed Design review, exact 2.2.1 source reconciliation | Tamir review before any code |
-| D1 | XNode/XWebServer additive implementation and compatibility tests, isolated private branch | Separate implementation approval |
+| D0 | HLD and Detailed Design review; exact 2.2.1 base reconciliation | Design review accepted; record verified base before any code |
+| D1 | XNode/XWebServer additive implementation and compatibility tests, isolated private branch | Tamir approved conditionally in #269; start only once base verification succeeds |
 | D2 | Disposable PostgreSQL Router PoC with pinned exact SDK and synthetic fixtures; route and lifecycle parity | Separate scoped PoC approval |
 | D3 | Full local Router integration and regression, native restore/rollback test | Separate integration approval |
 | D4 | Release/package publication or Stage/Production migration | Explicit independent decision, not authorized here |
 
-No Gate D1–D4 is authorized by these documents. A failing route, lifecycle, auth, store or settlement gate means stop and report, not relax readiness/authorization. Restoring the exact predecessor and independently restored disposable store is the safe rollback qualification; live data changes require a separate approved plan.
+D1 only is owner-approved subject to exact base verification; D2–D4 are not authorized. A failing route, lifecycle, auth, store or settlement gate means stop and report, not relax readiness/authorization. Restoring the exact predecessor and independently restored disposable store is the safe rollback qualification; live data changes require a separate approved plan.
 
 ## 7. Decisions for Tamir / implementation owner
 
 - Accept `_defer_web_start?: boolean` and `startWeb(options?)`, optional `_pre_routes` alongside existing `_routes`, before-bind upgrade registration. No `_web_composition` mode, no global route suppression.
 - Keep native HTTP/TLS behavior, defaults and routes. First PoC exercises existing Router HTTP binding.
-- Confirm measured Router route parity: retain native features in XWebServer but scope what Router exposes with its own narrow pre-admission/precedence middleware. If a native route/parser conflicts, determine smallest targeted solution; do not introduce a generic disable-all profile or silently expose it.
+- Preserve Router's entire existing ordered stack in the pre contributor (including terminal 404), not a new invented allowlist; confirm parity later in D2. Retain native features for all regular consumers. One upgrade dispatcher per selected listener and actual upgrade admission, no simultaneous independent gateways.
 - Agree to leave the legacy public exports, default module order/settings/HTTP behavior and existing sidecars unchanged.
 - Confirm Gordy's actual 2.2.1 branch/commit before code; check overlap with #234/#242/#243 and existing package release hold.
 
