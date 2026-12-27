@@ -104,6 +104,11 @@ export {
   XWebServer,
   type XWebRequest,
   type XWebRouteContributor,
+  type XWebListeningInfo,
+  type XWebOwnedUpgradeResource,
+  type XWebStartOptions,
+  type XWebUpgradeContext,
+  type XWebUpgradeContributor,
 } from "./XServer/XWebServer.js";
 export { XNode, type XNodeOptions } from "./XServer/XNode.js";
 export { createPostgreSQLRuntime } from "./XEntityManager/PostgreSQLRuntime.js";

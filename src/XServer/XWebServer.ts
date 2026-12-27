@@ -9,7 +9,7 @@ import path from "path";
 import fs from "fs";
 import http from "http";
 import https from "https";
-import type { Socket } from "node:net";
+import type { AddressInfo, Socket } from "node:net";
 import express from "express";
 import type { Express, NextFunction, Request, Response } from "express";
 import cors from "cors";
@@ -344,6 +344,35 @@ export type XWebSettings = {
   };
 };
 
+export interface XWebOwnedUpgradeResource {
+  /** Close the upgrade resource without closing the borrowed HTTP server. */
+  close(): void | Promise<void>;
+}
+
+export interface XWebUpgradeContext {
+  readonly server: http.Server;
+  own(resource: XWebOwnedUpgradeResource): void;
+  isAccepting(): boolean;
+}
+
+export type XWebUpgradeContributor = (context: XWebUpgradeContext) => void;
+
+export interface XWebStartOptions {
+  /** Synchronous application admission check around the native bind. */
+  _assert_admitted?: () => void;
+  /** Register against the selected HTTP or HTTPS listener before bind. Only one dispatcher may handle upgrades. */
+  _upgrades?: readonly XWebUpgradeContributor[];
+}
+
+export interface XWebListeningInfo {
+  /** Configured host. The address fields report the actual bound endpoints. */
+  readonly _host: string | undefined;
+  readonly _port: number;
+  readonly _https_port?: number;
+  readonly _http_address: AddressInfo;
+  readonly _https_address?: AddressInfo;
+}
+
 const DEFAULT_XWEB_SETTINGS: XWebSettings = {
   domain: "localhost",
   "http-port": 3000,
@@ -373,6 +402,11 @@ export class XWebServer {
   _secured_web_server?: https.Server;
   _app!: express.Express;
   _routes_handlers: XWebRouteContributor[] = [];
+  private _pre_routes: XWebRouteContributor[] = [];
+  private _upgrade_resources = new Set<XWebOwnedUpgradeResource>();
+  private _accepting = false;
+  private _managed_upgrades = false;
+  private _closing_listeners?: Promise<void>;
   private _sockets = new Set<Socket>();
   private _owned_servers = new Set<http.Server>();
   private _wormholes_server?: ReturnType<typeof createWormholesWSServer>;
@@ -381,7 +415,7 @@ export class XWebServer {
   private _stopping = false;
   private _oauth_mcp_admission?: OAuthMCPAdmission;
 
-  constructor() { }
+  constructor(private readonly _guard_start?: () => void) { }
 
   get _express_app() {
     return this._app;
@@ -441,6 +475,7 @@ export class XWebServer {
       }
     };
     this._app = express();
+    for (const handler of this._pre_routes) handler(this._app, this);
     const json = express.json({
       limit: XWEB_JSON_BODY_LIMIT,
       verify: preserveRawJsonBody,
@@ -478,7 +513,13 @@ export class XWebServer {
     _xlog.log("Xpell Web Server loaded ✅", this._engine_id);
   }
 
-  useRoutes(handler: XWebRouteContributor) {
+  useRoutes(handler: XWebRouteContributor, phase: "pre" | "default" = "default") {
+    if (phase === "pre") {
+      if (this._app !== undefined) throw new Error("E_XWEB_PRE_ROUTES_ALREADY_LOADED");
+      if (typeof handler !== "function") throw new TypeError("Invalid XWeb pre-route contributor");
+      this._pre_routes.push(handler);
+      return;
+    }
     this._routes_handlers.push(handler);
     if (this._app) {
       handler(this._app, this);
@@ -489,66 +530,121 @@ export class XWebServer {
   /* START                                                            */
   /* ---------------------------------------------------------------- */
 
-  async start() {
+  async start(options?: XWebStartOptions) {
+    this._guard_start?.();
     if (this._stopping) throw new Error("E_XWEB_STOPPED");
     if (this._start_promise) return this._start_promise;
     if (this._web_server?.listening) {
       if (!this._owned_servers.has(this._web_server)) throw new Error("E_XWEB_LISTENER_IN_USE");
       return "Web server started";
     }
-    const startup = this.startListeners();
+    const startup = options ? Promise.resolve().then(() => this.startListeners(options)) : this.startListeners();
     this._start_promise = startup;
     try { return await startup; }
     finally { this._start_promise = undefined; }
   }
 
-  private async startListeners(): Promise<string> {
+  private async startListeners(options?: XWebStartOptions): Promise<string> {
+    this.assertStarting();
     const listen_host = this._web_settings["listen-host"];
     if (listen_host !== undefined && (typeof listen_host !== "string"
       || !listen_host || listen_host.trim() !== listen_host)) {
       throw new TypeError("XWebServer listen-host must be a non-empty hostname or IP address");
     }
+    const ssl = this._web_settings["enable-ssl"];
+    const ssl_settings = this._web_settings["ssl-settings"];
     _xlog.log("⚙️ Starting Xpell Web Server...");
     try {
       const handler: http.RequestListener = (req, res) => {
-        if (this._stopping) { res.writeHead(503); res.end(); return; }
+        if (this._stopping || (options && !this._accepting)) {
+          res.writeHead(503);
+          res.end();
+          return;
+        }
         this._app(req, res);
       };
-      this._web_server = http.createServer(handler);
-      this.trackSockets(this._web_server);
-      await this.listen(this._web_server, this._web_settings["http-port"], listen_host);
-      _xlog.log(`HTTP listening on ${this._web_settings["http-port"]}`);
-      if (this._web_settings["enable-ssl"]) {
+      const server = this._web_server = http.createServer(handler);
+      this.trackSockets(server);
+      if (!options) await this.listen(server, this._web_settings["http-port"], listen_host);
+
+      let secured: https.Server | undefined;
+      if (ssl) {
         this._app.use(enforce.HTTPS({ trustProtoHeader: true }));
-
-        const creds = {
-          key: fs.readFileSync(this._web_settings["ssl-settings"]["ssl-pk-file"]),
-          cert: fs.readFileSync(
-            this._web_settings["ssl-settings"]["ssl-cert-file"]
-          ),
-          ca: fs.readFileSync(
-            this._web_settings["ssl-settings"]["ssl-chain-file"]
-          ),
-        };
-
-        this._secured_web_server = https.createServer(creds, handler);
-        this.trackSockets(this._secured_web_server);
-        await this.listen(this._secured_web_server, this._web_settings["ssl-settings"]["https-port"], listen_host);
-        _xlog.log(`HTTPS listening on ${this._web_settings["ssl-settings"]["https-port"]}`);
+        secured = this._secured_web_server = https.createServer({
+          key: fs.readFileSync(ssl_settings["ssl-pk-file"]),
+          cert: fs.readFileSync(ssl_settings["ssl-cert-file"]),
+          ca: fs.readFileSync(ssl_settings["ssl-chain-file"]),
+        }, handler);
+        this.trackSockets(secured);
+        if (!options) await this.listen(secured, ssl_settings["https-port"], listen_host);
       }
 
-      if (this._web_settings["enable-wormhole"]) {
+      if (options) {
+        this._managed_upgrades = true;
+        this.installDeferredUpgrades(secured ?? server, options._upgrades ?? []);
+      } else if (this._web_settings["enable-wormhole"]) {
         this._installWormholesV2();
       }
 
-      // ✅ SAFE fallback (after wormholes)
+      // The fallback must follow Wormholes REST.
       this._app.use((req, res) => res.json({ message: "o||o" }));
 
+      if (options) {
+        this.requireSynchronousHook(options._assert_admitted?.());
+        await this.listen(server, this._web_settings["http-port"], listen_host);
+        if (secured) await this.listen(secured, ssl_settings["https-port"], listen_host);
+        this.requireSynchronousHook(options._assert_admitted?.());
+        this.assertStarting();
+      }
+      this._accepting = true;
+      _xlog.log(`HTTP listening on ${this._web_settings["http-port"]}`);
+      if (secured) _xlog.log(`HTTPS listening on ${ssl_settings["https-port"]}`);
       return "Web server started";
     } catch (error) {
       this._stopping = true;
-      await this.closeListeners();
+      try { await this.closeListeners(); }
+      catch (cleanup_error) {
+        throw new AggregateError([error, cleanup_error], "XWebServer startup and cleanup failed");
+      }
       throw error;
+    }
+  }
+
+  private assertStarting(): void {
+    if (this._stopping) throw new Error("E_XWEB_STOPPED");
+  }
+
+  private requireSynchronousHook(result: unknown): void {
+    if (result && (typeof result === "object" || typeof result === "function")
+        && "then" in result && typeof result.then === "function") {
+      void Promise.resolve(result).catch(() => {});
+      throw new TypeError("XWeb startup hooks must be synchronous");
+    }
+  }
+
+  private installDeferredUpgrades(server: http.Server, contributors: readonly XWebUpgradeContributor[]): void {
+    const native = this._web_settings["enable-wormhole"];
+    if (native) this._installWormholesV2();
+    const context: XWebUpgradeContext = {
+      server,
+      own: resource => this._upgrade_resources.add(resource),
+      isAccepting: () => this._accepting && !this._stopping,
+    };
+    for (const contribute of contributors) this.requireSynchronousHook(contribute(context));
+
+    const dispatchers = server.rawListeners("upgrade");
+    if (dispatchers.length > 1 || ((native || contributors.length > 0) && dispatchers.length !== 1)
+        || (server !== this._web_server && this._web_server?.listenerCount("upgrade"))) {
+      throw new Error("E_XWEB_UPGRADE_DISPATCHER_CONFLICT");
+    }
+    const [dispatch] = dispatchers;
+    if (dispatch) {
+      // Apply transport admission in the same dispatch, before any WS handshake.
+      server.removeAllListeners("upgrade");
+      server.on("upgrade", (req, socket, head) => {
+        if (!context.isAccepting()) { socket.destroy(); return; }
+        Reflect.apply(dispatch, server, [req, socket, head]);
+      });
     }
   }
 
@@ -562,6 +658,7 @@ export class XWebServer {
   }
 
   private listen(server: http.Server, port: number, host?: string): Promise<void> {
+    this.assertStarting();
     return new Promise((resolve, reject) => {
       const failed = (error: Error) => { server.off("listening", ready); reject(error); };
       const ready = () => {
@@ -578,6 +675,7 @@ export class XWebServer {
   stop(): Promise<void> {
     if (this._stop_promise) return this._stop_promise;
     this._stopping = true;
+    this._accepting = false;
     this._stop_promise = (async () => {
       await this._start_promise?.catch(() => {});
       await this.closeListeners();
@@ -585,17 +683,30 @@ export class XWebServer {
     return this._stop_promise;
   }
 
-  private async closeListeners(): Promise<void> {
+  private closeListeners(): Promise<void> {
+    return this._closing_listeners ??= Promise.resolve().then(() => this.releaseListeners());
+  }
+
+  private async releaseListeners(): Promise<void> {
     const servers = [...this._owned_servers];
-    const wss = this._wormholes_server; this._wormholes_server = undefined;
+    this._owned_servers.clear();
+    const wss = this._wormholes_server;
+    this._wormholes_server = undefined;
     const closing: Promise<void>[] = servers.map(server => new Promise((resolve, reject) => {
+      if (this._managed_upgrades) server.removeAllListeners("upgrade");
       server.close(error => !error || (error as NodeJS.ErrnoException).code === "ERR_SERVER_NOT_RUNNING" ? resolve() : reject(error));
       server.closeAllConnections();
     }));
     if (wss) {
-      for (const ws of wss.clients) ws.terminate();
-      closing.push(new Promise(resolve => wss.close(() => resolve())));
+      closing.push(new Promise((resolve, reject) => {
+        for (const ws of wss.clients) ws.terminate();
+        wss.close(error => error ? reject(error) : resolve());
+      }));
     }
+    for (const resource of this._upgrade_resources) {
+      closing.push(Promise.resolve().then(() => resource.close()));
+    }
+    this._upgrade_resources.clear();
     // Includes upgraded sockets, which closeAllConnections deliberately excludes.
     for (const socket of this._sockets) socket.destroy();
     const results = await Promise.allSettled(closing);

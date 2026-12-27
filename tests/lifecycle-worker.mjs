@@ -24,6 +24,13 @@ async function initialize(input) {
   const options = { _work_folder: work, _system_xapps_path: systems, _port: 0, _host: '127.0.0.1',
     _web_settings: { 'enable-wormhole': input.mode === 'wormholes', 'enable-ssl': false, domain: 'public.example.invalid' },
     _xdb: { _type: 'sqlite', _root: path.join(work, 'xdb'), _cache: false } };
+  if (input.mode === 'deferred-maintenance') {
+    await node.start({ ...options, _defer_web_start: true });
+    const graphReady = node._started && _x.isRunning();
+    const hasListener = Boolean(node._web_server._web_server);
+    await node.stop();
+    return { graphReady, hasListener, coreRunning: _x.isRunning() };
+  }
   if (input.mode === 'scheduler-override') {
     let pending;
     let cancelled = 0;

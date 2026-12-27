@@ -76,13 +76,14 @@ async function environment(t, mode) {
 }
 const req = (op, params = {}, extra = {}) => ({ _module: 'xnet', _op: op, _params: params, ...extra });
 
-for (const mode of ['ownership', 'bind-failure', 'partial-failure', 'stop-during-load']) {
+for (const mode of ['ownership', 'bind-failure', 'partial-failure', 'stop-during-load', 'deferred-maintenance']) {
   test(`isolated XNode lifecycle: ${mode}`, { timeout: 20_000 }, async t => {
     const e = await environment(t, mode); const r = e.server.ready;
     if (mode === 'ownership') assert.deepEqual(r, { rejected: 'E_XNODE_CORE_IN_USE', foreignRunSurvived: true,
       framesContinued: true, workCreated: false, wrongOwnerStop: false });
     if (mode === 'bind-failure') assert.deepEqual(r, { rejected: 'EADDRINUSE', coreRunning: false, unrelatedListening: true, ownedListening: false });
     if (mode === 'partial-failure') assert.deepEqual(r, { rejected: 'injected module load failure', coreRunning: false, started: false, ownedListening: false });
+    if (mode === 'deferred-maintenance') assert.deepEqual(r, { graphReady: true, hasListener: false, coreRunning: false });
     if (mode === 'stop-during-load') assert.deepEqual(r, { coreRunningDuringStop: false, listeningDuringStop: false, rejected: 'E_XNODE_STOPPING' });
   });
 }
