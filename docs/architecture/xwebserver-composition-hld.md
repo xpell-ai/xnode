@@ -4,11 +4,11 @@
 >
 > Architecture: Echo / Tamir review. Future implementer: Gordy Cloud. This is a design contract, not an implementation or a release approval. Read with [Detailed Design](xwebserver-composition-detailed-design.md).
 
-## 1. Decision in one minute
+## 1. Decision in one minute (revised after Tamir review)
 
 **One native owner of the primary Router HTTP listener.** XNode initializes the runtime; Router initializes and admits its business store and selects its own routing policies; XWebServer owns the HTTP server, listener, socket and upgrade resource lifecycle. Express remains the HTTP engine inside XWebServer. No second Router-owned Express app/server.
 
-Two capabilities are introduced together as an opt-in **application composition profile**: deferred bind and explicit ordered route stack. The existing XNode boot path and defaults are unchanged. Router's existing handlers and Wormholes authorization are reused, not rewritten. Separate ingress boundaries (Sandbox webhook relay, Stage Pulse Unix socket) remain separate.
+**Revised decision (Tamir architecture review): no new composition mode and no removal of native routes.** Extend the existing interfaces with (1) optional deferred web start, (2) a pre-middleware/route contributor phase alongside existing `_routes`, and (3) a pre-bind upgrade registration hook with owned cleanup. The default XNode boot, native parsers/routes, middleware and Wormholes remain unchanged. Router's existing handlers and policies are reused; Router-specific route-admission and precedence must preserve its existing exposed surface. Separate ingress boundaries (Sandbox webhook relay, Stage Pulse Unix socket) remain separate.
 
 ### Before
 
@@ -41,7 +41,7 @@ flowchart TD
     R["Router: business composition"]
     S["PostgreSQL ownership + recovery"]
     X["Native XWebServer"]
-    L["One primary HTTP listener"]
+    L["Native primary HTTP listener"]
     W["Existing Router Wormholes REST / WS"]
     U["Existing Console / Onboarding"]
     P["Existing payment webhook handler"]
@@ -49,7 +49,7 @@ flowchart TD
     Y["Stage Pulse private Unix socket"]
     N -->|"owns lifecycle"| X
     R -->|"admit store"| S
-    R -->|"explicit routes and upgrade policy"| X
+    R -->|"pre/default contributors + upgrade policy"| X
     S -->|"admission before bind"| X
     X -->|"owns"| L
     L --> W
@@ -61,7 +61,7 @@ flowchart TD
     class X,L native
 ```
 
-Scope is **primary PostgreSQL Router hosting**. The sidecars are not additional primary Router listeners and must not be consolidated merely to achieve a smaller listener count.
+Scope is **primary PostgreSQL Router hosting**. Native HTTP/HTTPS configuration stays supported; the first Router PoC uses the existing single HTTP listener behind its ingress. The sidecars are not additional primary Router listeners and must not be consolidated merely to achieve a smaller listener count.
 
 ## 2. Evidence and baseline
 
@@ -83,7 +83,7 @@ The exact Gordy 2.2.1 integration branch was not verified by remote branch looku
 classDiagram
     class XNode {
         +start(options) Promise~void~
-        +startWeb(options) Promise~XWebListeningInfo~
+        +startWeb(options?) Promise~XWebListeningInfo~
         +stop() Promise~void~
     }
     class XWebServer {
@@ -96,6 +96,7 @@ classDiagram
     }
     class ApplicationComposition {
         <<application>>
+        +mountPreRoutes(app)
         +mountRoutes(app)
         +attachUpgrades(context)
         +assertAdmission()
@@ -116,12 +117,12 @@ classDiagram
         <<Wormholes>>
     }
     XNode "1" *-- "1" XWebServer : owns
-    XWebServer "1" *-- "0..1" HTTPServer : explicit HTTP profile
+    XWebServer "1" *-- "0..1" HTTPServer : Router HTTP profile
     XWebServer "1" *-- "0..1" WebSocketGateway : registered resource
     ApplicationComposition --> XNode : starts and stops
     ApplicationComposition --> RouterGateway : supplies policy
     ApplicationComposition --> BusinessStore : admits
-    ApplicationComposition ..> XWebServer : contributes routes
+    ApplicationComposition ..> XWebServer : contributes middleware / routes
     RouterGateway --> BusinessStore : domain authorization
     WebSocketGateway --> RouterGateway : delegates policy
 ```
@@ -133,7 +134,7 @@ Public signatures in this diagram are proposed, not existing APIs. XNode remains
 | Core, modules, XDB/entity graph, generic settings, lifecycle | XNode |
 | Express app, server creation, listen, admitted upgrade registration, tracked connections, stop | XWebServer |
 | Business-store admission, readiness policy, identity, Router commands, financial correctness | Router |
-| Route-specific HTTP parsing, CORS/origin/host allowlists, static assets, unknown-route behavior | Router in explicit profile |
+| Router-specific ingress admission, route precedence, raw parsers, static assets and unknown-route behavior | Router contributors; native stack remains present |
 | Reusable envelope and transport, existing authorization hooks | Wormholes; Router supplies policy |
 | Separate public webhook relay / private Pulse ingress, journal/provider state | Existing app sidecars, unchanged |
 
@@ -146,14 +147,14 @@ sequenceDiagram
     participant S as Business store
     participant W as XWebServer
     participant P as Primary HTTP and WS
-    C->>N: start(application profile)
+    C->>N: start(_defer_web_start: true)
     N->>N: Core, settings, module graph
     N-->>C: runtime ready (no socket)
     C->>S: acquire owner, recover, verify
     S-->>C: admission evidence
     C->>C: load Router / auth / financial services
-    C->>N: startWeb(admission, upgrade contributor)
-    N->>W: build explicit route stack
+    C->>N: startWeb(optional admission, upgrade contributor)
+    N->>W: build pre + native + existing route stack
     W->>W: create server; track resources
     W->>P: register scoped upgrade hooks before bind
     W->>C: assertAdmission (before listen)
@@ -173,16 +174,20 @@ There is no socket during module initialization or maintenance. Admission and re
 
 ## 5. Choices and non-goals
 
+**No global route suppression.** The built-in native HTTP stack remains available. Route contributors at an earlier phase are needed for raw-body processing and Router's ingress policy. Its legacy public surface is an application-level contract, not a generic XWebServer restriction. An app may allow native features where it wants them; for this migration, compare exact positive and negative routes (including native default auth/MCP/upload) and retain Router's existing allowlist. If any conflict cannot be addressed by the existing contributor mechanism and the new pre phase, raise it for review rather than disable the native stack or broaden exposure.
+
+
 | Option | Result |
 |---|---|
-| Existing route contributors only | Insufficient: legacy parser order, inherited routes, early bind and post-bind fallback remain. |
-| Opt-in native application composition | **Proposed**. Small extension in XNode/XWebServer, preserving default contracts. Allows Router to choose routes without duplicating the listening server. |
+| Existing route contributors only | Insufficient: `_routes` is applied after native parsers/Routes and native listener binds during XNode boot. |
+| Extend existing native interfaces | **Proposed**. Optional deferred start, pre-contributors and before-bind upgrade registration. Preserve native defaults and existing `_routes`, no new hosting mode. |
+| A separate closed-stack application mode | **Rejected in Tamir review.** Unnecessarily duplicates or suppresses native capabilities. Use app-owned route admission and targeted ordering instead; verify no new public routes in Router. |
 | Replace Express / remove dependency, or separate node-host package | Not needed for this purpose. Revisit only under a separate approved architecture/release decision. |
 | Move all sidecars to primary listener | Rejected for now: weakens deliberate ingress boundaries and changes hosted contracts. |
 
 - No default module graph change, new package, GraphQL/REST alternative framework, UI changes, XVM refactor, schema or persistence redesign.
 - No migration of legacy SQLite or hosted/Gemini/PayPal business logic in this change. No change to #267 or the current local Sandbox exercise.
-- Initial explicit profile supports exactly one HTTP listener behind existing ingress; TLS-direct explicit hosting is deferred until its contract is designed. Legacy native HTTP/TLS remains unchanged.
+- Preserve configured native HTTP/TLS behavior, not a hard-coded HTTP-only application mode. First Router PoC uses its existing HTTP profile; prove default TLS unaffected and deferred TLS parity before claiming support. No extra listener for Router.
 - No hard-coded numeric application ports; use configured binding. Temporary fixtures use OS-assigned port 0, not a hidden boot socket.
 
 ## 6. Delivery gates
@@ -190,7 +195,7 @@ There is no socket during module initialization or maintenance. Admission and re
 | Gate | Deliverable | Authority |
 |---|---|---|
 | D0 | HLD and Detailed Design review, exact 2.2.1 source reconciliation | Tamir review before any code |
-| D1 | XNode-only opt-in implementation and compatibility tests, isolated private branch | Separate implementation approval |
+| D1 | XNode/XWebServer additive implementation and compatibility tests, isolated private branch | Separate implementation approval |
 | D2 | Disposable PostgreSQL Router PoC with pinned exact SDK and synthetic fixtures; route and lifecycle parity | Separate scoped PoC approval |
 | D3 | Full local Router integration and regression, native restore/rollback test | Separate integration approval |
 | D4 | Release/package publication or Stage/Production migration | Explicit independent decision, not authorized here |
@@ -199,9 +204,9 @@ No Gate D1–D4 is authorized by these documents. A failing route, lifecycle, au
 
 ## 7. Decisions for Tamir / implementation owner
 
-- Accept one **application composition mode** rather than two independent flags. Deferred bind and closed HTTP routing are its invariants. Are there real consumers needing a different profile? Not addressed here.
-- Accept one explicit HTTP listener initially (native HTTPS/TLS unchanged in default mode).
-- Accept XNode public `startWeb` API and proposed registered upgrade resource contract (detailed design).
+- Accept `_defer_web_start?: boolean` and `startWeb(options?)`, optional `_pre_routes` alongside existing `_routes`, before-bind upgrade registration. No `_web_composition` mode, no global route suppression.
+- Keep native HTTP/TLS behavior, defaults and routes. First PoC exercises existing Router HTTP binding.
+- Confirm measured Router route parity: retain native features in XWebServer but scope what Router exposes with its own narrow pre-admission/precedence middleware. If a native route/parser conflicts, determine smallest targeted solution; do not introduce a generic disable-all profile or silently expose it.
 - Agree to leave the legacy public exports, default module order/settings/HTTP behavior and existing sidecars unchanged.
 - Confirm Gordy's actual 2.2.1 branch/commit before code; check overlap with #234/#242/#243 and existing package release hold.
 
