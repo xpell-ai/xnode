@@ -1,98 +1,121 @@
-# XNode 2.2.1 — Native XWebServer Composition (Detailed Design)
+# XNode 2.2.1 — Native XWebServer Composition (Detailed Design, revised)
 
 > **Review Candidate — Not Approved** · 2026-12-27 · [#269](https://github.com/AimeVerse/aime-operations/issues/269) · [HLD](xwebserver-composition-hld.md)
 >
-> Design only. The signatures and error identifiers below are proposals; no production code or tests were changed. The final implementation must reconcile this design with Gordy's verified 2.2.1 integration source. The current remote documentation base is XNode [d128af11e44c](https://github.com/xpell-ai/xnode/tree/d128af11e44c4d96a65d727eb59b884ef45866b9), package 2.1.0, and the Router baseline is [1214c35a](https://github.com/AimeVerse/xai-router/tree/1214c35afcab7ac007e3378c3c6082595aa24c8b). No exact existing 2.2.1 integration ref was confirmed.
+> Tamir architecture review: extend the existing native interfaces. **No new application composition mode, no global suppression of native routes, no new routing framework.** This revision supersedes the original closed-stack proposal. Proposed signatures below are design only. No code/test changes. Reconcile against Gordy's verified 2.2.1 integration ref before implementation; not yet verified remotely. Docs reference [XNode d128af11e44c](https://github.com/xpell-ai/xnode/tree/d128af11e44c4d96a65d727eb59b884ef45866b9) (manifest 2.1.0) and [Router 1214c35a](https://github.com/AimeVerse/xai-router/tree/1214c35afcab7ac007e3378c3c6082595aa24c8b). No service/SDK changes.
 
-## 1. Requirements and design trace
+## 1. Scope and requirements
 
-| ID | Required behavior | Verification group |
+| ID | Behavior | Verification |
 |---|---|---|
-| XW-01 | Default XNode behavior/API and module/route order unchanged. | V1 |
-| XW-02 | Application composition boots modules with no HTTP/HTTPS bind, including no ephemeral :0 bind; maintenance remains listener-free. | V2 |
-| XW-03 | Exactly one explicitly configured native HTTP listener, after app admission; concurrent starts cannot duplicate it. No numeric port policy. | V2, V4 |
-| XW-04 | Explicit, ordered route stack only; no inherited parsers, default routes/transport/fallback or implicit CORS. | V3 |
-| XW-05 | REST and upgrade contributors use same owned server and preserve existing Router policies. | V3, V5 |
-| XW-06 | Abort/failure/stop release tracked HTTP/WS resources and owned runtime; no partial cleanup skip or in-process restart. | V4 |
-| XW-07 | Preserve provider event raw bytes, identity, financial settlement and idempotency; unchanged independent ingress. | V5 |
-| XW-08 | Pinned exact SDK and isolated store; no Stage/Production/publish or live payment. | V6 |
-| XW-09 | Explicit mode rejects unsupported/ambiguous options; no implicit bind. Runtime module readiness is independent of app admission. | V1, V2, V4 |
+| XW-01 | Unchanged default XNode boot, routes, middleware, TLS, transports, exports and module graph. | V1 |
+| XW-02 | Optional deferred web start: complete runtime boot without binding HTTP/HTTPS; start only when requested. Maintenance stays listener-free. | V2 |
+| XW-03 | Add early contributor registration before built-in HTTP middleware; retain the current `_routes` stage and native route stack. | V3 |
+| XW-04 | Supply optional upgrade registration before native listen; XWebServer remains primary server/socket owner. Honor existing listener/TLS configuration. | V3, V4 |
+| XW-05 | Preserve Router's externally reachable route set, pre-parser raw webhook, existing auth and domain operations via Router-owned route policy, not SDK route suppression. | V5 |
+| XW-06 | Safe lifecycle, no duplicate bind, no residual owned resources or partial-cleanup skip. | V4 |
+| XW-07 | Preserve independent ingress, financial verification/idempotency, tenant and store ownership. | V5 |
+| XW-08 | Exact independently qualified SDK and isolated data; no publication, live provider or hosted service action. | V6 |
 
-## 2. Selected API proposal
+**Non-goals:** no `_web_composition` flag, no closed/empty stack mode, no mandatory removal of built-in routes, no separate Express owner or new web package, no mandatory disable-Wormholes or disable-TLS option for general apps. Router may retain its existing setting disabling the generic Wormholes gateway because it already supplies its own scoped gateway. No fixed application port or arbitrary deadline. No changes to feature #267, SDK release hold, or running #264.
 
-Use one coherent opt-in rather than exposing unrelated switches. Either existing default/legacy mode or **application** mode. Application mode implies deferred bind, fresh explicit stack and one HTTP listener. No new package or second host.
+## 2. Proposed API: additive changes only
 
-### Public contract (TypeScript sketch; not implementation)
+The current API already supports `_routes?: XWebRouteContributor[]` with `XWebRouteContributor = (app: Express, server: XWebServer) => void`. In reviewed code, XNode registers them and adds the built-in File Service contributor before calling `load()` and `start()`; XWebServer's `load` applies contributors **after** native JSON/form/CORS/default routes/static files. See [XNode L37–54, 296–307](https://github.com/xpell-ai/xnode/blob/d128af11e44c4d96a65d727eb59b884ef45866b9/src/XServer/XNode.ts#L296-L307), [XWebServer L443–485](https://github.com/xpell-ai/xnode/blob/d128af11e44c4d96a65d727eb59b884ef45866b9/src/XServer/XWebServer.ts#L443-L485).
+
+Two optional XNode fields, reusing the existing contributor type:
 
 ```ts
-// Existing XNodeOptions remains unchanged except this optional addition.
-type XNodeWebComposition = "application";
-type XNodeOptions = ExistingXNodeOptions & {
-  _web_composition?: XNodeWebComposition;
-};
-// Existing _routes?: XWebRouteContributor[] is reused.
-// Existing _host and _port are reused. Explicit mode requires both.
-// XWebRouteContributor = (app: Express, server: XWebServer) => void;
+// Add to the existing XNodeOptions; no mode enum or new host.
+_defer_web_start?: boolean;            // default false; omit to retain old boot
+_pre_routes?: XWebRouteContributor[];  // default []; early phase, same signature
+// _routes?: XWebRouteContributor[];   // unchanged existing phase
+```
 
+Proposed signatures and one small upgrade registration hook:
+
+```ts
 interface XWebOwnedUpgradeResource {
-  // close may release its own WS clients and registration only, never the HTTP server.
-  close(): void | Promise<void>;
+  close(): void | Promise<void>; // close its own WS/registration, not borrowed HTTP server
 }
 
 interface XWebUpgradeContext {
-  /** Borrowed handle, owned and bound solely by XWebServer. */
-  readonly server: import("node:http").Server;
-  /** Immediately register an acquired resource for guaranteed teardown. */
+  readonly server: import("node:http").Server; // existing native selected HTTP/HTTPS handle
   own(resource: XWebOwnedUpgradeResource): void;
-  /** Whether the native bind has completed and the host admits transport entry. */
-  isAccepting(): boolean;
+  isAccepting(): boolean; // native transport state; not business authorization
 }
 
 type XWebUpgradeContributor = (context: XWebUpgradeContext) => void;
 
 interface XWebStartOptions {
-  /** Synchronous, fail-closed assertion of the app's final admission.
-      Async verification is completed by the app before invoking startWeb.
-      Checked immediately before bind and after successful listen. */
-  _assert_admitted: () => void;
-  /** Ordered, synchronous registration; no binding or external I/O. */
-  _upgrades?: readonly XWebUpgradeContributor[];
+  // Optional hook: an application may reassert its current business admission
+  // immediately before and after bind. No new general-purpose auth requirement.
+  _assert_admitted?: () => void;
+  _upgrades?: readonly XWebUpgradeContributor[]; // register prior to listen
 }
 
 interface XWebListeningInfo {
-  readonly _host: string;  // configured host
-  readonly _port: number;  // actual listening port (nonzero, including :0 allocation)
+  readonly _host: string | undefined; // use existing configured host semantics
+  readonly _port: number;              // effective HTTP port, including :0 allocation
+  readonly _https_port?: number;       // effective HTTPS port when enabled
 }
 
 class XNode {
-  start(options?: XNodeOptions): Promise<void>;
-  /** Application mode only. Runtime must have completed boot. */
-  startWeb(options: XWebStartOptions): Promise<XWebListeningInfo>;
-  stop(): Promise<void>;
+  start(options?: XNodeOptions): Promise<void>; // existing
+  startWeb(options?: XWebStartOptions): Promise<XWebListeningInfo>; // deferred boot path
+  stop(): Promise<void>; // existing
 }
+
+// Additive XWebServer method overload/extension: retain useRoutes(handler).
+// useRoutes(handler, phase?: "pre" | "default")
+// XWebServer.start(options?: XWebStartOptions) retains its existing return behavior.
+// XNode.startWeb adapts ready/listening metadata from native server handles.
 ```
 
-`ExistingXNodeOptions` is explanatory shorthand, not a proposed renamed/exported type. Update the existing type in place; export new types via the existing barrel. Existing XWebServer `start()` remains available for legacy users; it **must reject** in application mode so it cannot bypass XNode's runtime gate. The native internal application bind entry is called only through XNode after runtime boot; choose a package-internal entry point/capability rather than exposing a second public bypass. Underlying `_web_server`/ `_express_app` are already reachable to trusted in-process code; this is an API/ownership contract, **not** a sandbox against arbitrary malicious code running in the same process.
+The optional phase parameter avoids creating a second route contributor type. Internally queue pre contributors and apply once before native middleware; existing default contributors remain in their original order. `_pre_routes` works even with ordinary automatic start. `startWeb` is a convenience for a successfully started deferred XNode; no required new flags for legacy users. Existing `XWebServer.start()` direct callers must retain compatibility; a deferred XNode owns and guards its associated native start until runtime boot completes (no bypass through ordinary early start). Choose the smallest internal readiness check in the verified SDK rather than a new public state framework. As before, trusted same-process application code has access to native handles; the contract is not a sandbox against arbitrary in-process modification.
 
-Proposed mode validation:
+**Host/port/settings:** preserve existing settings and binding semantics, including HTTP plus HTTPS when configured. Do not restrict application host/port beyond existing validation; port 0 is legitimate for disposable testing. First Router PoC uses its existing HTTP-only settings behind current ingress. Test deferred TLS/default native transport against existing contracts; if a necessary SDK capability is unavailable, raise a design decision before advertising support. Avoid any mandatory new mode or generic route filtering.
 
-- No option or undefined: old path exactly; legacy `_routes`, HTTP/TLS, default Wormholes, defaults and ordering preserved.
-- Explicit application mode: require host and integer port 0–65535; port 0 is allowed as an OS-assigned test binding. Production profile validation stays in Router. Reject unsupported TLS in this first slice (effective enable-ssl must be false). Require effective enable-wormhole false: no implicit default gateway. Reject invalid or unknown composition modes, ambiguous combinations, conflicting direct settings, invalid contributors or late registration before any socket creation. Validate effective settings after resolution, not only input.
-- Existing `_routes` list is snapshotted and validated at start. In app mode, apply once during explicit stack preparation at `startWeb`, after domain startup. No built-in file-service route injection; module initialization itself is unchanged. Disallow supported `useRoutes` registration after explicit snapshot/boot to prevent route drift (before boot, existing pre-registered contributors may be captured in documented order; reject duplicate registration attempts when detectable; never silently append defaults). Application code must not mutate the borrowed Express app after configuration. Do not attempt to tamper with private Express internals to enforce a false security boundary.
-- No automatically added middleware/route/asset fallback. An empty explicit stack is valid and exposes no app endpoint (plain Express unmatched 404); Router supplies its current terminal 404. No automatic native JSON parser, OAuth admission controller, TLS redirect, default Wormholes, package transfer, bootstrap, XAuth/MCP/File Service, CORS or static routes. Existing default stack untouched.
-
-### Example: legacy unchanged
+### Existing caller: unchanged
 
 ```ts
 const node = new XNode();
 await node.start({
   _port: 4000,
-  _routes: [existingRouteContributor]
+  _routes: [existingRouteContributor],
 });
+// Native web server starts during boot, exactly as before.
 await node.stop();
 ```
 
-### Example: Router composition (illustrative, not executable replacement)
+### App caller: earlier middleware, automatic start
+
+```ts
+await node.start({
+  _pre_routes: [
+    (app) => app.use(applicationMiddleware),
+  ],
+  _routes: [applicationRoutes],
+});
+// Existing native middleware/routes and normal start still run.
+```
+
+### App caller: defer bind until its own initialization finishes
+
+```ts
+await node.start({
+  _port: configuredPort,
+  _host: configuredHost,
+  _defer_web_start: true,
+  _pre_routes: [applicationPreRoutes],
+  _routes: [applicationRoutes],
+});
+await initializeApplication();
+const listening = await node.startWeb();
+// Same XWebServer; no second Express or HTTP server.
+```
+
+### Router adapter sketch (illustrative, not existing executable APIs)
 
 ```ts
 const node = new XNode();
@@ -101,242 +124,249 @@ const isReady = () => ready && existingReadinessAndOwnerChecks();
 
 await node.start({
   ...existingRuntimeOptions,
-  _web_composition: "application",
+  _defer_web_start: true,
   _host: configuredHost,
   _port: configuredPort,
-  _web_settings: { "enable-ssl": false, "enable-wormhole": false },
-  _routes: [mountExactExistingRouterStack]
+  _web_settings: {
+    "enable-ssl": false,
+    "enable-wormhole": false, // existing Router-specific setting
+  },
+  _pre_routes: [
+    mountRouterIngressPolicy,
+    mountExistingRawWebhookIfEnabled,
+    // Add existing Router routes here only where precedence requires it.
+  ],
+  _routes: [mountRemainingRouterRoutes],
 });
-// No port opened. Store owner acquisition requires started XNode.
 const store = await openExistingRouterStore(node);
 await recoverAndLoadExistingDomainModules(store);
 await existingFinalAsyncReadinessChecks(store);
+subscribeExistingOwnerLoss(() => {
+  ready = false;
+  stopExistingArmedWork();
+});
 
-// Register owner loss before startWeb; if lost in flight, do not publish readiness.
-subscribeExistingOwnerLoss(() => { ready = false; stopExistingArmedWork(); });
 const endpoint = await node.startWeb({
   _assert_admitted: () => assertExistingCurrentAdmission(store),
-  _upgrades: [attachRouterUpgradeGuardThenExistingGateway]
+  _upgrades: [attachRouterUpgradeGuardThenExistingGateway],
 });
-// The app domain gate is checked separately from generic transport gate.
 assertExistingCurrentAdmission(store);
 ready = true;
-// Return endpoint._port in the same profile receipt.
 ```
 
-The functions in this sketch deliberately refer to owning, existing Router operations, not new generic SDK APIs. The concrete Router adapter must preserve the current async owner/managed checks and bind receipt behavior. On any error—including post-bind app admission failure—withdraw readiness, close sidecars and managed reads, await node.stop, then propagate primary and cleanup failures. Owner-lost state is sticky for the process/profile; setting ready true after a lost owner is forbidden. Initialization/maintenance/restore-only skip startWeb entirely.
+Named functions in this sketch refer to existing ownership, route and reconciliation operations. Actual routing may need the existing REST/static handlers in the early phase to avoid native parser or asset precedence; measure exact route parity before choosing. Do not implement new abstract domain hooks. The optional admission callback must be synchronous (throw on failure; async owner/recovery verification is completed outside). Router uses it to preserve its own final gate; ordinary apps need not supply it. Owner loss is sticky for the app; do not publish ready after loss. Error path withdraws readiness and closes app-owned sidecars/managed reads and XNode, preserving primary and cleanup failures.
 
-### UML class/detail view of the new seam
+### UML class view
 
 ```mermaid
 classDiagram
     class XNodeOptions {
-        +_web_composition
-        +_host
-        +_port
+        +_defer_web_start
+        +_pre_routes
         +_routes
     }
     class XNode {
-        -_startup
-        -_shutdown
-        -_webBind
         +start(options)
         +startWeb(options)
         +stop()
+    }
+    class XWebServer {
+        +useRoutes(handler, phase)
+        +load()
+        +start(options)
+        +stop()
+        -ownedServers
+        -trackedSockets
     }
     class XWebStartOptions {
         +_assert_admitted()
         +_upgrades
     }
-    class XWebServer {
-        -ownedServers
-        -ownedUpgradeResources
-        -trackedSockets
-        -accepting
-        +load()
-        +start()
-        +stop()
-    }
     class XWebUpgradeContext {
-        <<interface>>
         +server
         +own(resource)
         +isAccepting()
     }
     class XWebOwnedUpgradeResource {
-        <<interface>>
         +close()
     }
-    XNode --> XNodeOptions : boot
-    XNode --> XWebStartOptions : deferred bind
-    XNode *-- XWebServer : exclusive owner
-    XWebServer --> XWebUpgradeContext : lend before bind
-    XWebServer *-- XWebOwnedUpgradeResource : cleanup registry
-    XWebUpgradeContext --> XWebOwnedUpgradeResource : register immediately
+    XNode --> XNodeOptions : config
+    XNode *-- XWebServer : existing ownership
+    XNode --> XWebStartOptions : optional deferred bind
+    XWebServer --> XWebUpgradeContext : borrowed server before bind
+    XWebServer *-- XWebOwnedUpgradeResource : cleanup registration
 ```
 
-Names of private fields in diagrams are conceptual; reuse existing ones instead of duplicating state.
+Conceptual private names only; reuse existing fields and lifecycle promises.
 
-## 3. Lifecycle, concurrency and failures
+## 3. Lifecycle and ordering
 
-There are two lifecycles (existing XNode runtime and opt-in XWebServer transport). Avoid a duplicate global state machine: extend existing runtime ownership checks and track only the additional web-bind transition.
+Two concerns exist already: XNode runtime graph and native XWebServer listener. Deferred start separates their timing. No new global lifecycle manager. In the deferred branch, preserve settings and setup, load modules first, then prepare/load the web stack and bind through native startWeb after the app's initialization. Existing auto-start branch maintains its current load and bind timing.
 
 ```mermaid
 stateDiagram-v2
     [*] --> New
-    New --> Booting: start application mode
-    Booting --> RuntimeReady: graph + readiness checks pass
+    New --> Booting: start defer=true
+    Booting --> RuntimeReady: graph + checks pass
     Booting --> Failed: boot error
-    RuntimeReady --> Preparing: startWeb
-    Preparing --> Binding: route stack sealed / upgrade setup / admit
-    Preparing --> Failed: invalid setup or admission
-    Binding --> Listening: listen and last admission pass
-    Binding --> Failed: listen error or admission loss
-    New --> Stopping: stop
-    Booting --> Stopping: stop / fence immediately
-    RuntimeReady --> Stopping: stop / maintenance done
-    Preparing --> Stopping: concurrent stop
-    Binding --> Stopping: concurrent stop
+    RuntimeReady --> PreparingWeb: startWeb
+    PreparingWeb --> Binding: routes + upgrade registration
+    PreparingWeb --> Failed: setup/admission error
+    Binding --> Listening: successful listen
+    Binding --> Failed: failure/admission loss
+    RuntimeReady --> Stopping: maintenance stop
+    Booting --> Stopping: stop
+    PreparingWeb --> Stopping: stop
+    Binding --> Stopping: stop
     Listening --> Stopping: stop
-    Listening --> Listening: owner lost / app gate false
-    Failed --> Stopping: release all acquired resources
-    Stopping --> Stopped: cleanup attempted / errors reported
+    Failed --> Stopping: cleanup
+    Stopping --> Stopped: release
     Stopped --> [*]
 ```
 
-| Event | Rules and result |
-|---|---|
-| start while boot in flight | Existing XNode coalescing/ownership. App-mode runtime can complete without listening; `server:started` still means runtime graph started, not HTTP bound. No change to legacy event semantics; use explicit startWeb Promise/address as listener receipt. |
-| startWeb before start settled / wrong mode | Reject without acquiring resources; no implicit runtime boot. Proposed errors `E_XNODE_WEB_NOT_READY`, `E_XNODE_WEB_MODE`. Rejected preconditions do not terminate an otherwise valid runtime. |
-| startWeb valid, first call | Freeze options and create one in-flight promise before registration/listen. Snapshot admitted callbacks; build explicit Express stack once; register upgrade resources; final pre-bind check; call native listen; final post-listen check; publish effective address only on success. |
-| concurrent or repeated startWeb | Same options object/first in-flight promise may be coalesced; second different configuration rejected (`E_XWEB_CONFIGURATION_LOCKED`). After success, same options can return original receipt; no re-registration. Avoid comparing closure source text or shallowly treating different functions as equivalent. |
-| failure during route/upgrade setup, listen or final admission | Gate false immediately. Close all acquired handles (including partially acquired ones registered before failure), aggregate cleanup errors with original cause. Terminally stop this runtime/process; no hidden retry/rebind. New process for a fresh attempt. |
-| stop during boot/preparing/bind | Set terminal and fence Core synchronously as today, withdraw transport gate, revoke borrowed registration context, close acquired resources. Allow existing user hooks to settle; no unsafe cancellation of arbitrary application code. Check stopping after each await; no later listen/ready publish. Ensure no deadlock: startWeb failure may request node cleanup only after its own bind promise settles; stop awaits bind settlement before final cleanup, never awaits itself. |
-| owner loss after listening | Existing app readiness predicate denies product commands and webhook work; armed services stop as baseline. Transport remains bound until existing profile policy stops it. Do not equate generic transport listening with business readiness, nor auto-rebind with a new store owner. |
-| stop twice / restart | Identical stop promise; terminal runtime, fresh process only. Close all resources even if an early close fails. Preserve the existing fence-before-cleanup contract. |
+- `start` honors existing startup coalescing and exclusive Core ownership. Deferred completion marks runtime graph ready, not listener bound, so the existing `server:started` event retains its runtime meaning. Use startWeb completion and actual address for listener state. Verify subscribers; no new mandatory event.
+- `startWeb` before runtime completes rejects without opening a port. In auto-start mode use existing native startup contract; no new bind. Coalesce concurrent identical deferred calls; no second listener or route re-registration. A conflicting request to change options while binding/listening fails clearly (not silently reconfigure). Keep normal default native behavior for old calls.
+- Successful bind returns effective configured address/port. A precondition error before acquisition need not terminate a valid runtime; real failure after resources are acquired triggers terminal cleanup. Reuse current fresh-process requirement for stopping/restarting XNode.
+- If optional admission throws before/after bind, withdraw transport gate, close acquired resources and propagate cause. Router retains existing business readiness and owner-loss checks; socket readiness does not approve any operation or payment. Maintenance/restore-only never invokes startWeb.
+- Stop fences runtime/commands synchronously, withdraws transport gate, coalesces stop calls, awaits in-flight bind settlement and ensures all tracked resources released. Check stopping after awaits; no subsequent listen/receipt. Avoid waiting on one's own bind promise when cleanup follows failure. App hooks should settle; cannot cancel arbitrary user code safely. All cleanup attempted even if one close fails.
+- Don't freeze or disable the existing default route API globally. New pre contributors must be configured before native middleware installation (because appending later cannot prepend to Express); reject unsupported late **pre** registration rather than pretending it is early. Existing default late contributor semantics remain unchanged. Router snapshots the selected configuration during its own start and does not mutate it during the parity exercise.
 
-Proposed `E_XWEB_APP_CONFIG`, `E_XWEB_CONFIGURATION_LOCKED`, `E_XWEB_APP_ADMISSION` error categories to review against existing conventions. Preserve useful cause/aggregate errors; never return a success receipt after rejected admission.
-
-### Upgrade and bind ordering
-
-The current native `startListeners` binds before installing optional default Wormholes and fallback. Explicit mode does **not** use that ordering. First create tracked HTTP server without listening; attach exact Stage upgrade guards and existing WS gateway (in that order); register every acquired resource immediately; then call listen. Use the existing server socket tracker to cover upgraded sockets. Host never invokes a generic default upgrade or app-supplied command dispatch on its own.
+### Sequence: deferred Router primary listener
 
 ```mermaid
 sequenceDiagram
-    participant N as XNode.startWeb
+    participant R as Router
+    participant N as XNode
+    participant S as Store
     participant W as XWebServer
-    participant A as Route contributors
-    participant U as Upgrade contributors
-    participant H as Owned HTTP server
-    N->>W: verified runtime + start options
-    W->>A: build ordered stack once
-    A-->>W: completed (no defaults)
-    W->>H: create and track server, unbound
-    W->>U: borrowed handle + own + isAccepting
-    U->>H: attach guards then WS transport
-    U->>W: register each acquired close resource
-    W->>N: assertAdmission
-    W->>H: listen(host, port)
-    H-->>W: listening / actual address
-    W->>N: assertAdmission again
-    W-->>N: listening receipt
-    Note over W,H: On any failure, revoke admission and teardown
+    participant L as Native HTTP server
+    R->>N: start(_defer_web_start=true)
+    N->>N: existing runtime graph startup
+    N-->>R: graph ready, no bind
+    R->>S: initialize, acquire, recover and verify
+    R->>R: load existing domain modules
+    R->>N: startWeb(options)
+    N->>W: load configured routes
+    W->>W: early contributors
+    W->>W: native middleware, routes, default contributors
+    W->>L: create and track unbound server
+    W->>L: attach native and/or app upgrades
+    W->>R: optional assert admission
+    W->>L: listen
+    L-->>W: listening
+    W->>R: optional assert admission
+    W-->>R: effective address
+    R->>R: publish business readiness
+    Note over R,L: Existing per-request and WS policy remains authoritative
 ```
 
-During binding or stopping, the transport gate does not permit any domain work. HTTP uses the existing stopping/pre-bind guard pattern; upgrade admission must be enforced in the actual WS upgrade path, not just by registering an independent EventEmitter listener that destroys a socket while another handler still processes it. Confirm supported Wormholes hook or explicit upgrade routing in the exact SDK; if the existing WS transport cannot enforce this ordering without change, **stop and revise design** rather than introduce a second dispatcher or weaken policy. No business readiness is implied by successful socket connection. After bind, preserve observed HELLO/REST/WS and existing request-level readiness semantics; do not turn every health/login/read into a privileged operation or broadly loosen any gate. Probe the brief bind race in V4/V5. App-specific upgrade contributors are responsible for using `isAccepting` in the supported upgrade admission route and must not call listen/close on the underlying HTTP server.
+### Upgrade hook and resource ownership
 
-## 4. HTTP composition and parity
+Current native `startListeners` binds HTTP and optional HTTPS, then installs default Wormholes and fallback. For deferred path, separate creation/registration from listen: prepare server(s) using same native settings, track sockets; use the selected server (HTTPS if configured, otherwise HTTP) for the existing native and/or app upgrade registration before listen. No external listener, no new command framework. Default no-option boot and route ordering unaffected; do not change legacy path unnecessarily. Verify deferred TLS sequencing and redirect behavior in native tests.
 
-Match the pre-existing stack exactly rather than mechanically installing all default native routes. Existing Router entry points: [PostgreSQLComposition route assembly](https://github.com/AimeVerse/xai-router/blob/1214c35afcab7ac007e3378c3c6082595aa24c8b/server/src/candidate/PostgreSQLComposition.ts#L170-L189), [RouterGateway.ts](https://github.com/AimeVerse/xai-router/blob/1214c35afcab7ac007e3378c3c6082595aa24c8b/server/src/runtime/RouterGateway.ts#L32-L87), [#268 route matrix](https://github.com/AimeVerse/aime-operations/issues/268#issuecomment-8126672867).
+For Router, existing scoped WH gateway replaces default WH using its already-established `enable-wormhole: false` setting. Generic apps may use native WH/defaults, and the hook can coexist with native WH for nonconflicting upgrade routes as supported by the actual SDK. Detect/confine any route collision: do not silently register two handlers for the same upgrade. No mandatory SDK disable flag. App upgrade hooks receive borrowed server and immediately register each acquired close resource; they must not bind or close the borrowed HTTP server. Reuse native socket tracker and close registered WS resources; terminate clients and detach upgrade handlers. If contributor setup throws, close resources already registered. Keep native owned WH teardown for defaults.
 
-| Order | Router stack (profile-conditional) | Contract |
+During bind/stop, app domain work remains gated; where needed, use native transport admission in actual upgrade handling, not an independent listener that destroys a socket while another listener still processes the upgrade. Confirm the exact Wormholes SDK supports pre-bind handoff, ordering and guard before implementation. If not, return a focused design amendment rather than build another transport or weaken existing policy. Existing request-level HELLO, auth, context and readiness semantics are preserved after bind. No generic requirement for an admission callback, no new expiry.
+
+## 4. Route phases and Router compatibility
+
+```mermaid
+flowchart TD
+    B["XWebServer creates Express app"] --> P["NEW optional pre contributors"]
+    P --> J["Existing native parser and middleware"]
+    J --> N["Existing native routes and assets"]
+    N --> A["Existing _routes contributors"]
+    A --> G["Configured native / custom transport"]
+    G --> F["Existing fallback"]
+```
+
+The phases specify **registration order**, not a claim that every request passes through all phases: Express uses normal middleware matching and termination. The early phase enables app-specific guards or handlers (raw webhook, exact asset or REST route where measurement proves necessary) to end a request before a conflicting default middleware; the native route stack itself remains installed and enabled by its existing configuration. Ordinary apps see exactly the same default capabilities.
+
+Router has historically excluded native upload/MCP/OAuth/bootstrap/default gateway from its exposed surface. We must not accidentally enable those routes during this hosting-only migration. Use Router's own ingress policy using existing handlers/allowlist. Before native stack, match the permitted method/path and profile (including static file inventory and headers), return existing 403/404 for denied requests. Do not implement a global new default-route switch. Where a native handler on an allowed path interferes with the current Router result, mount the relevant existing Router handler earlier, if supported; validate the result. Keep legitimate native endpoints that the Router explicitly chooses to expose in a separately reviewed scope; no new exposure merely because the host changed.
+
+| Router surface | Planned registration | Invariant |
 |---|---|---|
-| 1 | Sandbox exact host/origin guard; or Stage private Console HTTP guard | Reject mismatch before downstream work. Stage upgrade guard attached to actual server before WS. |
-| 2 | Stage Console asset/policy mount when eligible (Stage replica only) | Maintain exact headers, paths and auth policy. |
-| 3 | First-payment webhook when explicitly enabled | Exact existing route; raw request handling before generic parser. |
-| 4 | Local Application UI when local | Existing static Console/Onboarding and admin fallback only. |
-| 5 | Existing `createWormholesRestRouter(options)` | Same request size/transport context/correlation/origin and allowlist. |
-| 6 | Router terminal 404 | No inherited native fallback. |
+| Sandbox host/origin; Stage private Console guard | Early, before any native processing | Same guard and exact origin, no expanded auth. Stage upgraded server guard before WH attachment. |
+| Router allowed method/path, profile and unknown-route behavior | Early application middleware derived from existing reachable surface; verify static GET/HEAD behavior | Prior 403/404 and no new native route exposure. Must not invent business restrictions or block valid routes. |
+| PayPal first-payment webhook (if enabled) | Early, ahead of any generic parser | Preserve exact raw bytes, 16,384-byte limit, inflation off, UTF-8 validation, selected transmission headers and status mapping. |
+| Console / Onboarding / assets | Existing contributor; earlier only as needed to preserve current precedence | Same files, fallback, headers, paths/methods. |
+| Router Wormholes REST | Existing gateway via app contributor, earlier if native parser would change limits/errors/raw body handling | Same existing gateway and scoped authorization; default WH setting already disabled for Router. |
+| Router Wormholes WS | Pre-bind hook; same actual server and gateway | Same origin/auth/path/scope/envelopes; no duplicate default upgrade. |
+| Unknown allowed-but-unmatched route | App-level existing fallback semantics; verify that built-in fallback does not alter Router result | Exact baseline 404. Use targeted Router handler/middleware where needed, not a new closed native mode. |
 
-Stage, local and Sandbox mounts are conditional, not a single permissive combined profile. The generic XNode default app retains default parsers, CORS, native routes and its existing fallback. In explicit mode, do not invoke default route-installation methods, the default file-service contributor, native bootstrap/static middleware, OAuth/MCP admission routes or fallback. Do not export a new request dispatch mechanism; use Express contributors and existing Wormholes with scope already defined by the owning Router.
+Measure positive and negative requests against old and new host for each profile. Do not assume installed native routes are exposed if the application rejects earlier; equally, don't assume route parity simply because a middleware exists. If the proposed early phase cannot achieve parity without targeted changes, **stop for review** and justify the smallest additional native extension. We explicitly reject globally removing all native routes or adding a generic closed-stack mode in advance. The implementation plan must not silently route unmatched requests to an expanded native surface.
 
-**Financial route:** [PayPalFirstPaymentWebhook.ts](https://github.com/AimeVerse/xai-router/blob/1214c35afcab7ac007e3378c3c6082595aa24c8b/server/src/modules/XAIRouter/payments/paypal-sandbox/PayPalFirstPaymentWebhook.ts#L5-L22) establishes a raw JSON parser limited to 16,384 bytes, inflation off, and UTF-8 round-trip validation. Preserve exact method/path, media type, raw bytes/selected headers and status mapping; do not parse/re-serialize or infer settlement from browser redirect. Keep [native settlement and grant boundary](https://github.com/AimeVerse/xai-router/blob/1214c35afcab7ac007e3378c3c6082595aa24c8b/server/src/modules/XAIRouter/payments/paypal-sandbox/PayPalFirstPayment.ts#L444-L475) unchanged. Exact original #241/#264 synthetic tests must remain green; independent provider readback and duplicate/claim policy are domain invariants, not generic transport duties.
+Source: [Router route assembly](https://github.com/AimeVerse/xai-router/blob/1214c35afcab7ac007e3378c3c6082595aa24c8b/server/src/candidate/PostgreSQLComposition.ts#L170-L189), [RouterGateway](https://github.com/AimeVerse/xai-router/blob/1214c35afcab7ac007e3378c3c6082595aa24c8b/server/src/runtime/RouterGateway.ts#L32-L87), [raw webhook](https://github.com/AimeVerse/xai-router/blob/1214c35afcab7ac007e3378c3c6082595aa24c8b/server/src/modules/XAIRouter/payments/paypal-sandbox/PayPalFirstPaymentWebhook.ts#L5-L22), [#268 route parity](https://github.com/AimeVerse/aime-operations/issues/268#issuecomment-8126672867).
 
-**Ingress:** keep [Sandbox webhook bridge](https://github.com/AimeVerse/xai-router/blob/1214c35afcab7ac007e3378c3c6082595aa24c8b/server/scripts/review-onboarding-sandbox.mjs#L130-L142) on separate authorized ingress; no UI/Wormholes exposure. Keep [Stage Pulse socket](https://github.com/AimeVerse/xai-router/blob/615e9bd52727db72e82e872e5d958bab11ada66d/server/src/runtime/StagePulseService.ts#L37-L86) private and unchanged. No new public webhook URL, provider calls or live ingress in any PoC.
+**Separate ingress remains unchanged:** [Sandbox webhook-only bridge](https://github.com/AimeVerse/xai-router/blob/1214c35afcab7ac007e3378c3c6082595aa24c8b/server/scripts/review-onboarding-sandbox.mjs#L130-L142) and [Stage Pulse private socket](https://github.com/AimeVerse/xai-router/blob/615e9bd52727db72e82e872e5d958bab11ada66d/server/src/runtime/StagePulseService.ts#L37-L86). Never expose UI/Console/Wormholes to the payment relay. Preserve independent payment settlement/readback, event deduplication, one grant, pending/restart and checkouts; no financial logic changes.
 
-## 5. Source-level change plan (separate approval)
+## 5. Minimal file-level plan (not implementation approval)
 
-| Step | File / seam | Intended change | Explicit non-change |
+| Step | File/seam | Proposed edit | Preserve |
 |---|---|---|---|
-| M1 | XNode `src/XServer/XNode.ts` L37–54, 210–264, 272–379 | Add opt-in enum, validate options; capture existing contributors once; skip web load/start and automatic upload contribution only in app mode while preserving module graph; add startWeb gate and state receipt; integrate bound promise into terminal cleanup. | Legacy `start()`, scheduler, XDB/EntityManager, module order and store authority. |
-| M2 | XNode `src/XServer/XWebServer.ts` L366–409, 443–485 | Extract/reuse common settings/app initialization; explicit stack calls contributors only, no default parsers/routes/fallback; validate immutable-by-contract registration phase. | Default load and OAuth/MCP behavior. |
-| M3 | Same L492–637 | Reuse native server creation/listen/socket tracker; explicit HTTP path attaches contributors before listen; guard transport, manage registered upgrade cleanup and aggregated errors. Reuse native owned server rather than duplicate server code where possible. | Legacy SSL, default Wormholes and settings semantics. |
-| M4 | XNode `src/index.ts` L103–108 | Export proposed type contracts only as needed; no new package. | Existing exports/deep paths. |
-| M5 | XNode `src/test.ts` and focused test file(s) selected after current suite inspection | Add V1–V4 regression/isolated transport fixtures; check packed consumer declaration compatibility, not only workspace. | No provider or financial policy test rewrite. |
-| P1 | Router `server/src/candidate/PostgreSQLComposition.ts` | Replace standalone `express()` and `createServer()` ownership seam with new opt-in; retain ordered route contributors, final store admission, readiness and port receipt. Maintenance path never binds. | Store schema, account/project IDs, provider logic. |
-| P2 | Router `server/src/runtime/HostedStageConsole.ts`, `RouterGateway.ts`, local UI/webhook mount | Only if needed, separate route installation and upgrade registration for native attach; reuse current auth/options and scope. | Domain rules, Google auth, existing routes. |
-| P3 | Router lifecycle/sidecar teardown, tests and isolated SDK recipe | Close each app-owned resource and node stop even if predecessor close rejects; qualify exact SDK/lock for profile, not silent replacement; preserve rollback predecessor. | Running #264, unrelated upgrades or release activation. |
+| M1 | XNode `src/XServer/XNode.ts` L37–54, 210–264, 272–379 | Extend XNodeOptions with optional `_defer_web_start`, `_pre_routes`. Validate contributors using existing validation; keep same module graph, distinguish deferred web start at existing call site. Add startWeb with state gate/receipt. | Normal start/port/settings, default module order, existing file-service contributor, Core and storage. |
+| M2 | XWebServer `src/XServer/XWebServer.ts` L366–409, 443–485 | Add early phase to current route contributor registration and apply immediately after Express creation before default parser/middleware. Keep all existing middleware/route installation and default phase. | Native XAuth/OAuth/MCP/static/CORS/asset routes, File Service, legacy contributor behavior. |
+| M3 | Same L492–637 | Optional pre-bind upgrade callback/ownership cleanup; on deferred start prepare and attach native/custom upgrades before bind, reuse existing start/listen/track/close logic; no duplicate server implementation. | Existing legacy startup, TLS settings, native WH behavior for old consumers. |
+| M4 | `src/index.ts` L103–108 | Export only needed new option/hook types via existing barrel. | All supported exports and deep paths; no new package. |
+| M5 | Existing XNode tests + focused fixture | Add V1–V4 tests incl packed consumer; run default compatibility first. | Existing test meaning and tests for default behaviors. |
+| P1 | Router `server/src/candidate/PostgreSQLComposition.ts` | In separately approved PoC, replace standalone Express/HTTP with deferred native XNode/XWebServer, reuse current routes and configured origin/port, unchanged store checks. No boot :0. | Original handler/policy and all service profile semantics. |
+| P2 | Router `RouterGateway.ts`, `HostedStageConsole.ts`, existing UI/webhook paths | Adapt only route/upgrade mounting order and existing Router ingress admission required for parity. Prefer existing routes in default phase where safe, raw webhook/guards in pre. | Domain authorization/Google/PayPal contracts; no generic route suppression. |
+| P3 | Router app-owned lifecycle and SDK recipe/tests | Close sidecars/managed reads even if an earlier close rejects; final native stop owns HTTP/WS. Pin artifact graph and independently qualify rollback. | Running #264 and its exercise, original router_dev, unrelated branches. |
 
-M1–M5 are XNode-only. P1–P3 are a later, separately approved PoC in a separate branch/workspace. Existing XNode default cleanup at [L395–447](https://github.com/xpell-ai/xnode/blob/d128af11e44c4d96a65d727eb59b884ef45866b9/src/XServer/XNode.ts#L395-L447) already fences Core and uses all-settled for resources. Preserve it. Existing XWebServer [L555–604](https://github.com/xpell-ai/xnode/blob/d128af11e44c4d96a65d727eb59b884ef45866b9/src/XServer/XWebServer.ts#L555-L604) tracks owned servers and all sockets, including upgraded connections. Extend rather than reimplement; registered WS close must terminate clients, detach its upgrade registration and not close the borrowed server. On stop initiate all close operations then await together to avoid waiting for a WS handshake before terminating clients. Report aggregate failures; verify no unowned handle is closed. Router custom cleanup [L329–348](https://github.com/AimeVerse/xai-router/blob/1214c35afcab7ac007e3378c3c6082595aa24c8b/server/src/candidate/PostgreSQLComposition.ts#L329-L348) sequences awaits; improvement belongs only to the changed ownership slice.
+XNode existing [stop L395–447](https://github.com/xpell-ai/xnode/blob/d128af11e44c4d96a65d727eb59b884ef45866b9/src/XServer/XNode.ts#L395-L447) already fences Core and all-settled cleanup. XWebServer [L555–604](https://github.com/xpell-ai/xnode/blob/d128af11e44c4d96a65d727eb59b884ef45866b9/src/XServer/XWebServer.ts#L555-L604) tracks server/socket ownership; extend existing tracker for borrowed upgrade resources and avoid waiting for an open WS before terminating clients. Preserve failure error reporting and avoid closing unrelated handles. Router app-side cleanup [L329–348](https://github.com/AimeVerse/xai-router/blob/1214c35afcab7ac007e3378c3c6082595aa24c8b/server/src/candidate/PostgreSQLComposition.ts#L329-L348) needs review only in changed ownership slice.
 
-## 6. Compatibility and dependencies
+M1–M5 are XNode-only and require separate approval. P1–P3 later separate Router PoC. Legacy SQLite and package extraction excluded.
 
-| Lane | Evidence | Plan |
+## 6. Compatibility and dependency checks
+
+| Lane | Source | Qualification |
 |---|---|---|
-| XNode main reviewed | d128af11e44c / 2.1.0 | Reference only. Preserve legacy APIs and package consumers. |
-| Gordy 2.2.1 | Exact integrating SHA not confirmed | Verify branch/tree, compare this design to actual code and parallel work, obtain review decision if divergence. No guessed version/branch, no edit to TLS candidate. |
-| #257 local/Stage-derived | Router 7858da1 / XNode a7926fb9 | A future candidate requires exact separately qualified workspace identity. Existing store not used in PoC. |
-| #264 local Sandbox | Router 1214c35a / sealed npm 2.2.0-rc.1 | Require new exact isolated SDK graph and explicit compatibility/receipt review, do not bypass RC admission. |
-| Pulse precedent | Existing native route contributor pattern; distinct SDK | Default regression only. No app migration or SDK replacement in #269. |
+| Verified design base | XNode d128af11e44c, manifest 2.1.0 | Preserve existing public defaults/API; documentation only. |
+| Gordy 2.2.1 | exact integration ref not verified | Reconcile current code and tests; do not edit TLS/other contributors' branch or merge without authority. |
+| #257 local / Stage-derived | Router 7858da1 / XNode a7926fb9 | Verify exact workspace identity for later candidate; Stage source-only/synthetic. |
+| #264 | Router 1214c35a / sealed SDK npm 2.2.0-rc.1 | New isolated compatible SDK recipe/receipt before candidate; no silent SDK swap or bypass. |
+| Pulse | Existing native host/contributor pattern | Default regression only; no app edit. |
 
-Use clean pinned builds, native ABI checks, manifests/lock/tarball checks and an independent packed consumer; no registry publication. Existing release hold and parallel 2.2.1 PG work stay untouched. The broad host-package design is not a dependency of this change.
+Use pinned reproducible build/lock/artifact/ABI checks and independent packed consumer. No package publication. The broader [host composition design](https://github.com/xpell-ai/xnode/blob/15171cc342e6e10525317d1cb23bbdaa3f6b2d15/docs/architecture/xnode-host-composition-design.md) is not required here.
 
 ## 7. Acceptance matrix (not executed)
 
-All tests offline, isolated, pinned sources and fresh processes. Record exact commands, fixture, expected/actual, commit/tree and counts. No real provider secrets/calls, no running local Router, no hosted environment.
+Prove each requirement in isolated processes using installed native tooling and existing fixtures. No real provider credentials/calls, no live local Router/Stage/Production. Existing test failures separately attributed to exact baseline. Record actual versions, commands, test counts and source/diff.
 
-| ID | Scenario and oracle |
+| ID | Test and expected result |
 |---|---|
-| V1.1 | Default `start()` + caller contributors: same module order, settings, native default routes, middleware behavior, transport and fallback, start/stop tests all pass. |
-| V1.2 | Default SSL and default Wormholes existing tests pass; no change to legacy public/deep imports, declarations or export names. Clean packed-consumer type regression. |
-| V2.1 | App mode start with instrumented listener count: no HTTP or HTTPS listen calls anywhere during boot and maintenance, no transient port 0 bind, runtime services ready. |
-| V2.2 | Valid configured host/port and :0 fixture: exactly one owned HTTP bind, returned effective port or precondition error; two calls cannot create two listeners. |
-| V2.3 | Invalid mode, missing host/port, out-of-range port, native TLS/default WH enabled, non-function contributor, direct legacy web start in explicit mode, premature startWeb: reject without a socket. |
-| V2.4 | Late route registration or changed second-start options rejected; contributors run exactly once in registration order. |
-| V3.1 | Synthetic explicit HTTP route set/methods/headers/404 matches expected; negative probes for native default endpoints, CORS, public assets, package transfer, OAuth/MCP/File Service; no leaked default fallback. |
-| V3.2 | Route-specific raw parser receives original bytes (including whitespace), valid limits, correct media type, no implicit parser. Malformed, oversized, compressed and incompatible input rejected as baseline. |
-| V3.3 | Only selected WS upgrade route and existing guard context; invalid path/host/origin/unsupported/auth attempts denied. REST/WS same options/scope, context, request size and envelope ID. |
-| V4.1 | Start fail pre-bind admission, route contributor throw, upgrade contributor throw after registering resource: no bound port, all owned resources cleaned; original error retained. |
-| V4.2 | Port collision and after-bind admission failure: no success receipt, no residual listener/server/socket/WS/DB ownership. Unrelated pre-existing listener remains up. |
-| V4.3 | Concurrent startWeb same options coalesced; different options rejected; stop during boot/bind, stop twice, stop after failure, no in-process restart; detect deadlock with bounded test timeout (not production cutoff). |
-| V4.4 | Stop with active HTTP and upgraded WS, one close callback rejects: every owned resource release attempted; error aggregate, no owned server left. Inject/verify partial failures, including resource registry. |
-| V4.5 | Race requests/upgrades during asynchronous bind/owner admission: no unauthorized domain execution before readiness. Test actual upgrade gate, not merely absence of a successful client callback. |
-| V5.1 | Disposable Router profile parity baseline vs candidate: exact positive and negative route matrix per local/Sandbox/Stage synthetic profile; Console auth and XVM scoped reads/HELLO; no new route or expanded auth. |
-| V5.2 | Fresh isolated PostgreSQL synthetic account/project, valid and invalid identity, tenant access, project/admin ownership, password regression, restart with same IDs; owner-loss/readiness withdrawal. |
-| V5.3 | Synthetic signed provider events with original bytes, duplicate raw-header cases, bad signatures, independent readback mismatch, malformed/oversized/compressed input; same prior status mapping. Single approved synthetic 60,000-grant path, replay and conflicting duplicate no extra grant. Durable pending/recovery/restart. |
-| V5.4 | Webhook relay remains path-only, deny public UI/Console/Wormholes; synthetic private Pulse socket retains assigned-key scope, method, context and upgrade denial. No external payment egress. |
-| V6.1 | Clean XNode build/test and packed consumer; exact branch/artifact/dependency/ABI verification for isolated Router; preserve prior release receipts. |
-| V6.2 | Stop candidate, release listener/WS/DB fences, restore independent predecessor-compatible fixture from approved native backup; exact predecessor launcher/SDK serves same identity/project and journal. No live data overwritten or unresolved payment replay. |
+| V1.1 | Old `start()`, old `_routes`, default native HTTP endpoints, static files, parser/CORS/headers, fallback, default WH, module order and stop all unchanged. No option required. |
+| V1.2 | Legacy TLS and previous deep imports/exports/type declarations verified; clean packed-consumer tests. |
+| V2.1 | Deferred boot and maintenance: instrument actual listen calls, zero; XNode modules/owner capability ready. No auto-start when deferred. |
+| V2.2 | Default bind and intentional deferred bind through existing settings; free fixed port and OS-assigned :0 both work; actual address returned. Router PoC exactly one owned HTTP listener. Deferred native TLS settings parity verified separately. |
+| V2.3 | Premature startWeb and conflicting repeat configuration reject without a socket; same-option concurrent starts do not double-register or bind. |
+| V2.4 | Optional app admission hook succeeds or rejects; no hook needed for ordinary app. Invalid pre/upgrade contributor handled consistently, no socket leaks. |
+| V3.1 | Pre middleware observes original body/order, can terminate an app request before native parser. Existing native routes remain reachable in an unrestricted native fixture and existing _routes run in their original order. With no pre contributors, behavior unchanged. |
+| V3.2 | Pre + native + original app route precedence, raw request bytes including whitespace, media type and malformed/oversized/compressed behavior; test supported late default contributor behavior and rejection of late pre registration. |
+| V3.3 | Native WH remains available when configured, custom selected upgrade attaches before bind and both REST/WS policy/context match native contracts. Nonconflicting route registration or supported precedence; no double dispatch on conflict. |
+| V4.1 | Pre/upgrade hook throws (including after owned resource registration), optional admission fails: no success receipt/socket leak; prior resources closed and cause retained. |
+| V4.2 | Port collision and post-bind admission failure: close owned listener(s)/WS only; unrelated existing service remains. |
+| V4.3 | Stop during boot/bind, duplicate calls, stop twice, restart only as supported existing fresh process; no deadlock. |
+| V4.4 | Open HTTP and WS at stop; one close rejects, all owned resources' cleanup attempted and aggregate reported. Native/default shutdown regression. |
+| V4.5 | Race during bind/stop; actual upgrade and per-request policy prohibits unauthorized domain work before readiness. Existing HELLO/login semantics after bind. |
+| V5.1 | Disposable Router positive/negative route matrix for local/Sandbox and synthetic Stage: exact reachable surface, no accidental native admin/auth/MCP/upload/default gateway/asset exposure, unchanged static/404/raw parser/WH. Default XNode routes remain installed; Router guard/precedence preserves public profile. |
+| V5.2 | Isolated PostgreSQL synthetic account/project, password/auth, tenant/project/API key, scoped XVM, owner-loss and restart identity, existing managed read and maintenance semantics. |
+| V5.3 | Offline synthetic signed webhook, independent readback mismatch, duplicate/raw-header variants, malformed or compressed/oversized body, same status mapping; one approved synthetic 60,000 grant, no replay grant, pending/recovery/restart. |
+| V5.4 | Relay only allowed webhook/health; deny public UI and WH. Synthetic Stage Pulse Unix ingress maintains existing method/key/context/upgrade boundary. No provider egress. |
+| V6.1 | Clean exact XNode build/test, package declaration consumer, locked dependency and ABI verification, existing release hold. |
+| V6.2 | Stop candidate and verify socket/writer fences released; restart exact predecessor source/SDK/profile on independently restored disposable compatible store, same auth/account/project/journal. Never overwrite live store. |
 
-Later commands should be derived from actual verified 2.2.1 scripts, e.g. existing `npm run build`, `npm test` and `npm run test:packed-consumer-types` in the reviewed main manifest; run focused native PG tests only against guarded disposable configuration. Record exact baseline passing/failing tests; do not hide pre-existing failures. No tests or builds were executed to author this design.
+Later commands use actual scripts after verified 2.2.1 checkout, including existing main manifest `npm run build`, `npm test`, packed consumer check, guarded disposable PostgreSQL tests. No tests/builds executed to author the docs.
 
-## 8. Implementation review / risks / stop conditions
+## 8. Decisions, risk and review gates
 
-| Risk | Gate |
-|---|---|
-| Hidden native middleware/default routes or generic WH bypass | Fail V3; compare actual reachable surface, not private Express stack inspection alone. |
-| SDK cannot support pre-bind upgrade admission and ordering | Validate implementation contract before coding; if unsupported, ask for a narrow design amendment, not another independent HTTP server/transport. |
-| Early readiness event misinterpreted | Runtime and listener receipts explicitly separate; verify all affected subscribers. |
-| Unfinished close or owner loss while binding | Terminal path plus all-owned cleanup, no auto-rebind; V4. |
-| Exact 2.2.1 branch differs or conflicts with parallel PG work | Reconcile source/diff with Gordy, do not rebase/overwrite without authorization; report decisions. |
-| RC graph cannot use intended XNode artifact | Separate custody/compatibility qualification; do not loosen admission guards. |
-| Route/status/financial differences | Preserve handlers and revert before adoption; no use of #264 exercise. |
+- This revision resolves the prior design choice: **extend, do not isolate or replace the native web stack.** Confirm the specific minimal API names and pre-phase semantics against Gordy's source before code.
+- Highest risk: native route collision or native parser changes the Router result. Measure actual parity including all negative paths; scope with Router ingress middleware and targeted precedence. If not sufficient, bring evidence to design review. Do not pre-emptively add a generic disable-all switch or broaden the product surface.
+- Confirm native upgrade hook capability and TLS listener selection in exact SDK; if new transport abstraction seems required, stop and revise the design before coding.
+- Optional assertion is a generic lifecycle hook, not a required financial activation mechanism or additional approval loop.
+- Concurrent #234/#242/#243 changes and release hold unaffected. Verify 2.2.1 lineage; do not assume historical package matches #264 sealed graph.
+- Separate approvals: D0 design review → D1 XNode focused implementation → D2 disposable Router PoC → D3 local integration → D4 any live deploy/publication. No changes to #267, #264 live exercise, main or hosted environments now.
 
-**Review questions:** confirm combined app profile, proposed API names and single explicit HTTP-only scope; confirm route snapshot policy, upgrade close contract and actual transport support; confirm runtime versus listener semantics and failure terminality; verify actual 2.2.1 baseline and choose release dependency strategy later. XNode implementation, Router migration, package publish, Stage/Production and live Sandbox purchase remain separately gated.
+## References
 
-## 9. References
-
-- [HLD](xwebserver-composition-hld.md), [#269](https://github.com/AimeVerse/aime-operations/issues/269), [#268 handoff](https://github.com/AimeVerse/aime-operations/issues/268#issuecomment-8126672867).
-- [XNode existing options and startup](https://github.com/xpell-ai/xnode/blob/d128af11e44c4d96a65d727eb59b884ef45866b9/src/XServer/XNode.ts#L37-L54), [full boot](https://github.com/xpell-ai/xnode/blob/d128af11e44c4d96a65d727eb59b884ef45866b9/src/XServer/XNode.ts#L272-L379).
-- [XWebServer parser / registration](https://github.com/xpell-ai/xnode/blob/d128af11e44c4d96a65d727eb59b884ef45866b9/src/XServer/XWebServer.ts#L443-L485), [bind, teardown and default WH](https://github.com/xpell-ai/xnode/blob/d128af11e44c4d96a65d727eb59b884ef45866b9/src/XServer/XWebServer.ts#L492-L637).
-- [Broader historical host composition](https://github.com/xpell-ai/xnode/blob/15171cc342e6e10525317d1cb23bbdaa3f6b2d15/docs/architecture/xnode-host-composition-design.md) (separate proposal).
+[HLD](xwebserver-composition-hld.md) · [#269](https://github.com/AimeVerse/aime-operations/issues/269) · [#268](https://github.com/AimeVerse/aime-operations/issues/268#issuecomment-8126672867) · [Native XNode startup/options](https://github.com/xpell-ai/xnode/blob/d128af11e44c4d96a65d727eb59b884ef45866b9/src/XServer/XNode.ts#L272-L379) · [Native middleware order](https://github.com/xpell-ai/xnode/blob/d128af11e44c4d96a65d727eb59b884ef45866b9/src/XServer/XWebServer.ts#L443-L485) · [Native bind and cleanup](https://github.com/xpell-ai/xnode/blob/d128af11e44c4d96a65d727eb59b884ef45866b9/src/XServer/XWebServer.ts#L492-L637).
