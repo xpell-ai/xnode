@@ -2,8 +2,8 @@
   "package": "@xpell/node",
   "repository": "xpell-ai/xnode",
   "privateRepository": false,
-  "manifestSHA256": "23db764f683220f2d8d6ae3c0e8cac440a25e0fe11a1d5b24c0e82f468ee146c",
-  "indexSHA256": "e8d85400fc54149cbd30a4bc446a7a1535d93c71910d249d379f7c4940135c2e",
+  "manifestSHA256": "1b1a15a4e79eb2c9e122f577eef146cf8d76377a1f26e2c1e33faab84f92352a",
+  "indexSHA256": "0de3ceab79d85c2f50447ca5575987f2eb9472ab599cdf4637c891ec86808469",
   "releaseEnabled": true,
-  "vaultBindingSHA256": "f49029c811f99b78391d631cb4659c6f1b3152e1d1b11406f3a002437b6a0136"
+  "vaultBindingSHA256": "d58122b82ac599d49dc907fcbef87b5a5474ac21a37b6fe6f8a3efdc4cb57e89"
 }
