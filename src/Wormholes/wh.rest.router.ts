@@ -23,7 +23,7 @@ import { _xlog } from "@xpell/core";
 
 import type { WHAny, WHContext, WHEnvelope } from "./wh.types.js";
 import { parseEnvelope, stringifyEnvelope, makeHello } from "./wh.codec.js";
-import { handleEnvelope, type WHGatewayOptions } from "./wh.gateway.js";
+import { handleEnvelope, resolveReqAuth, type WHGatewayOptions } from "./wh.gateway.js";
 import { whBadEnvelope, whInternal } from "./wh.errors.js";
 
 /* -------------------------------------------------------------------------- */
@@ -107,33 +107,6 @@ function mkCtx(req: Request, opts: WHGatewayOptions): WHContext {
             _to: opts._node ? { _node: opts._node } : undefined,
         },
     };
-}
-
-async function resolveReqAuth(env: WHAny, ctx: WHContext, opts: WHGatewayOptions): Promise<void> {
-    if (!opts._auth) return;
-
-    const env_token = typeof env._token === "string" && env._token.trim()
-        ? env._token.trim()
-        : undefined;
-    const token = env_token ?? ctx._meta?._token;
-    if (!token) return;
-
-    try {
-        const auth = await opts._auth({ _token: token }, ctx);
-        ctx._auth = auth?._authenticated === true
-            ? {
-                _authenticated: true,
-                _clearance_level: auth._clearance_level,
-                _user_id: auth._user_id,
-                _account_id: auth._account_id,
-                _agent_id: auth._agent_id,
-                _auth_type: auth._auth_type,
-            }
-            : { _authenticated: false };
-        if (auth?._sid) ctx._sid = auth._sid;
-    } catch {
-        ctx._auth = { _authenticated: false };
-    }
 }
 
 /**

@@ -59,6 +59,10 @@ import {
   toOAuthRedirect,
   verify_jwt,
 } from "../XAuth/index.js";
+import { getVerifiedJwtFreshness } from "../XAuth/XAuthModule.js";
+import { bind_native_browser_login, is_jwt_current, revoke_native_browser_session } from "../XAuth/XAuthUtils.js";
+import { whAuthFreshness } from "../Wormholes/wh.gateway.js";
+import { whNativeRequestContext } from "../Wormholes/wh.ws.server.js";
 
 declare global {
   namespace Express {
@@ -737,6 +741,7 @@ export class XWebServer {
 
     // WS
     this._wormholes_server = createWormholesWSServer(server, {
+      [whNativeRequestContext]: true,
       _node: this._engine_id,
       _xpell: "2.0.0-alpha",
       _path: "/wh/v2",
@@ -842,8 +847,10 @@ export class XWebServer {
             "xauth login did not return a session token.",
           );
         }
-        this.setAuthCookie(res, req, token, this.readAuthSessionExpiry(login_result));
-        const auth = await this.resolveOAuthBrowserAuth(req, res, token);
+        const session = bind_native_browser_login(token);
+        this.setAuthCookie(res, req, session.token,
+          Math.min(this.readAuthSessionExpiry(login_result) ?? session.payload.exp, session.payload.exp));
+        const auth = await this.resolveOAuthBrowserAuth(req, res, session.token);
         if (!auth) {
           throw new XWebBootstrapError(401, XAUTH_ERR.UNAUTHORIZED, "Invalid credentials.");
         }
@@ -1251,8 +1258,16 @@ export class XWebServer {
         return { _authenticated: false };
       }
 
+      let is_current = getVerifiedJwtFreshness(auth);
+      if (auth._auth_type === "jwt" && !is_current) {
+        // Hosts can return a fresh auth projection from their XAuth override.
+        const claims = verify_jwt(token);
+        is_current = () => is_jwt_current(claims);
+      }
+
       return {
         _authenticated: true,
+        [whAuthFreshness]: is_current,
         _clearance_level: typeof auth._clearance_level === "number"
           ? auth._clearance_level
           : 0,
@@ -1685,12 +1700,9 @@ export class XWebServer {
           );
         }
 
-        this.setAuthCookie(
-          res,
-          req,
-          token,
-          this.readAuthSessionExpiry(login_result),
-        );
+        const session = bind_native_browser_login(token);
+        this.setAuthCookie(res, req, session.token,
+          Math.min(this.readAuthSessionExpiry(login_result) ?? session.payload.exp, session.payload.exp));
 
         res
           .status(200)
@@ -1713,6 +1725,9 @@ export class XWebServer {
     });
 
     this._app.post("/xauth/logout", (req, res) => {
+      const token = this.readCookie(req, XWEB_AUTH_COOKIE_NAME)
+        ?? req.headers.authorization?.match(/^Bearer\s+(\S+)$/i)?.[1];
+      if (token) revoke_native_browser_session(token);
       this.clearAuthCookie(res, req);
       res
         .status(200)

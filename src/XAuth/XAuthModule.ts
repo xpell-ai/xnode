@@ -37,11 +37,17 @@ import {
   get_mcp_token_jwt_config,
   get_oauth_mcp_access_token_jwt_config,
   hash_secret,
+  is_jwt_current,
   is_local_dev_mode,
+  is_native_browser_session,
+  issue_native_browser_session,
   pick_safe_jwt_claims,
   sign_jwt,
   verify_secret,
   verify_jwt,
+  XAUTH_DEV_ACCOUNT_ID as DEV_ACCOUNT_ID,
+  XAUTH_DEV_CLEARANCE_LEVEL as DEV_CLEARANCE_LEVEL,
+  XAUTH_DEV_USER_ID as DEV_USER_ID,
   XAUTH_ERR,
   xauth_unauthorized
 } from "./XAuthUtils.js";
@@ -53,12 +59,14 @@ import {
 
 const DEV_EMAIL = "admin@local.dev";
 const DEV_PASSWORD = "admin";
-const DEV_USER_ID = "dev-user";
-const DEV_ACCOUNT_ID = "dev-account";
-const DEV_CLEARANCE_LEVEL = 100;
 const SUPER_USER_CLEARANCE_LEVEL = 999;
 const MCP_TOKEN_CLEARANCE_LEVEL = 100;
 
+const jwt_freshness = new WeakMap<object, () => boolean>();
+
+export function getVerifiedJwtFreshness(auth: object): (() => boolean) | undefined {
+  return jwt_freshness.get(auth);
+}
 
 
 export const XAUTH_OPS: Record<string, XpellSkillCommand> = {
@@ -280,13 +288,7 @@ export class XAuthModule extends XModule {
       throw xauth_unauthorized("Invalid credentials", XAUTH_ERR.INVALID_CREDENTIALS);
     }
 
-    const token = sign_jwt({
-      _user_id: DEV_USER_ID,
-      _account_id: DEV_ACCOUNT_ID,
-      _clearance_level: DEV_CLEARANCE_LEVEL,
-      _auth_type: "jwt"
-    });
-    const payload = verify_jwt(token);
+    const { token, payload } = issue_native_browser_session();
     const user: XAuthUser = {
       _id: DEV_USER_ID,
       email,
@@ -338,17 +340,21 @@ export class XAuthModule extends XModule {
         _user_id: payload._user_id
       });
 
+      const safe_claims = pick_safe_jwt_claims(payload);
+      if (is_native_browser_session(payload)) delete safe_claims.jti;
+      const auth: XAuthVerifyJwtResult["_auth"] = {
+        _authenticated: true,
+        _auth_type: "jwt",
+        _user_id: payload._user_id,
+        _account_id: payload._account_id,
+        _clearance_level: payload._clearance_level,
+        ...safe_claims
+      };
+      jwt_freshness.set(auth, () => is_jwt_current(payload));
       return {
         _ok: true,
         _valid: true,
-        _auth: {
-          _authenticated: true,
-          _auth_type: "jwt",
-          _user_id: payload._user_id,
-          _account_id: payload._account_id,
-          _clearance_level: payload._clearance_level,
-          ...pick_safe_jwt_claims(payload)
-        }
+        _auth: auth
       };
     } catch (err) {
       _xlog.warn("[xauth] jwt verification failed");
@@ -400,7 +406,7 @@ export class XAuthModule extends XModule {
         ? auth._clearance_level
         : 0;
 
-    if (auth._authenticated !== true || !user_id || !account_id) {
+    if (auth._authenticated !== true || !user_id || !account_id || jwt_freshness.get(auth)?.() === false) {
       throw xauth_unauthorized("Admin authentication required", XAUTH_ERR.UNAUTHORIZED);
     }
 
@@ -442,6 +448,9 @@ export class XAuthModule extends XModule {
     const params = (xcmd._params ?? {}) as XAuthCreateOAuthAuthorizationCodeParams;
     const ctx = is_record((xcmd as any)._ctx) ? (xcmd as any)._ctx : {};
     const auth = is_record(ctx._auth) ? ctx._auth : {};
+    if (jwt_freshness.get(auth)?.() === false) {
+      throw xauth_unauthorized("Authenticated browser session required");
+    }
     return createXAuthOAuthAuthorizationCode(params, auth as any);
   }
 
