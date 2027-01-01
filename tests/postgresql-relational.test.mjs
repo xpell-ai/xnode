@@ -69,6 +69,6 @@ test('bounded text uses native unique B-tree; unbounded keys retain full-value g
  assert.ok(indexes.some(i=>i.indisunique&&i.ddl.includes('(code)')));assert.ok(f.inventory._layouts[0]._fields.find(f=>f._name==='name')._digest);
 });
 
-test('accepted v1-v4 metadata migration checksums remain unchanged',()=>{
- assert.deepEqual(MIGRATION_CHECKSUMS,["","5ecaeceef0b23bac3590f12e1a45461f54f642f0411ded1ec21338db74c0c4c8","ec3268246efaaaad97b068a806552335bc24e23a21c0c42bb7a2cb9645e6b715","850a3a958c77eceaf0511d93fb4530faf08fe6c1d4f235c1f1d033db50cc6a7d","6c4565501ace85f532fc9939e4c45d2071667259d514eae8da1c91f47b3c4ffb"]);
+test('accepted v1-v5 metadata migration checksums remain unchanged',()=>{
+ assert.deepEqual(MIGRATION_CHECKSUMS,["","5ecaeceef0b23bac3590f12e1a45461f54f642f0411ded1ec21338db74c0c4c8","ec3268246efaaaad97b068a806552335bc24e23a21c0c42bb7a2cb9645e6b715","850a3a958c77eceaf0511d93fb4530faf08fe6c1d4f235c1f1d033db50cc6a7d","6c4565501ace85f532fc9939e4c45d2071667259d514eae8da1c91f47b3c4ffb","5faf90db7799574206553e43a10dfafca7a006ac18c430cf165f1a613a16cbd7"]);
 });

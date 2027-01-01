@@ -22,6 +22,7 @@ import { _x } from "@xpell/core";
 import { XError } from "@xpell/core";
 
 import type { XResponseData } from "@xpell/core";
+import { detect_token_type, is_jwt_current, verify_jwt } from "../XAuth/XAuthUtils.js";
 
 import type {
   WHAny,
@@ -48,6 +49,8 @@ import {
 /* Types                                                                      */
 /* -------------------------------------------------------------------------- */
 
+export const whAuthFreshness = Symbol("Wormholes credential freshness");
+
 export type WHAuthResult = {
   _authenticated: boolean;
 
@@ -60,6 +63,7 @@ export type WHAuthResult = {
   _account_id?: string;
   _agent_id?: string;
   _auth_type?: string;
+  [whAuthFreshness]?: () => boolean;
 
   // extra payload returned to client in AUTH RES
   _result?: any;
@@ -171,6 +175,67 @@ function requireAuthed(opts: WHGatewayOptions, ctx: WHContext): void {
   }
 }
 
+const auth_freshness = new WeakMap<NonNullable<WHContext["_auth"]>, () => boolean>();
+
+function applyAuthResult(ctx: WHContext, result: WHAuthResult | undefined): boolean {
+  const is_current = result?.[whAuthFreshness];
+  if (result?._authenticated !== true || (is_current && !is_current())) {
+    ctx._auth = { _authenticated: false };
+    return false;
+  }
+
+  ctx._auth = {
+    _authenticated: true,
+    _clearance_level: result._clearance_level,
+    _user_id: result._user_id,
+    _account_id: result._account_id,
+    _agent_id: result._agent_id,
+    _auth_type: result._auth_type,
+  };
+  if (is_current) auth_freshness.set(ctx._auth, is_current);
+  if (result._sid) ctx._sid = result._sid;
+  return true;
+}
+
+async function authenticate(
+  resolve: NonNullable<WHGatewayOptions["_auth"]>,
+  payload: WHAuthPayload,
+  ctx: WHContext,
+): Promise<WHAuthResult> {
+  const token = typeof payload._token === "string" && payload._token.trim()
+    ? payload._token.trim()
+    : ctx._meta?._token;
+  // A stock transport can carry XAuth credentials through a host policy hook.
+  // Bind freshness to the verified token before awaiting that hook.
+  let is_current: (() => boolean) | undefined;
+  if (token && detect_token_type(token) === "jwt") {
+    try {
+      const claims = verify_jwt(token);
+      is_current = () => is_jwt_current(claims);
+    } catch {
+      // The host can authenticate credentials it owns, including opaque handles.
+    }
+  }
+  const result = await resolve(payload, ctx);
+  if (is_current && result?._auth_type === "jwt" && !result[whAuthFreshness]) {
+    return { ...result, [whAuthFreshness]: is_current };
+  }
+  return result;
+}
+
+export async function resolveReqAuth(env: WHAny, ctx: WHContext, opts: WHGatewayOptions): Promise<boolean> {
+  const envelope_token = typeof env._token === "string" ? env._token.trim() : "";
+  const token = envelope_token || ctx._meta?._token;
+  if (!opts._auth || !token) return false;
+
+  try {
+    applyAuthResult(ctx, await authenticate(opts._auth, { _token: token }, ctx));
+  } catch {
+    ctx._auth = { _authenticated: false };
+  }
+  return true;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Gateway                                                                    */
 /* -------------------------------------------------------------------------- */
@@ -219,25 +284,18 @@ export async function handleEnvelope(
           return makeRes(env._id, xres);
         }
 
-        const out = await opts._auth(payload ?? {}, ctx);
-
-        if (!out || out._authenticated !== true) {
+        let out: WHAuthResult;
+        try {
+          out = await authenticate(opts._auth, payload ?? {}, ctx);
+        } catch (error) {
           ctx._auth = { _authenticated: false };
+          throw error;
+        }
+
+        if (!applyAuthResult(ctx, out)) {
           const xres = err(whUnauthorized("Invalid credentials"), started);
           return makeRes(env._id, xres);
         }
-
-        // commit auth into ctx
-        ctx._auth = {
-          _authenticated: true,
-          _clearance_level: out._clearance_level,
-          _user_id: out._user_id,
-          _account_id: out._account_id,
-          _agent_id: out._agent_id,
-          _auth_type: out._auth_type,
-        };
-
-        if (out._sid) ctx._sid = out._sid;
 
         const result_payload = {
           _sid: ctx._sid,
@@ -254,6 +312,11 @@ export async function handleEnvelope(
       }
 
       case "REQ": {
+        let is_current = ctx._auth && auth_freshness.get(ctx._auth);
+        if (is_current && !is_current()) {
+          ctx._auth = { _authenticated: false };
+          is_current = undefined;
+        }
         requireAuthed(opts, ctx);
 
         const started = now();
@@ -272,6 +335,10 @@ export async function handleEnvelope(
         // optional authz hook
         if (opts._authorize_req) {
           await opts._authorize_req(cmd, ctx, req._id);
+        }
+
+        if (is_current && !is_current()) {
+          throw whUnauthorized("Credentials are no longer current");
         }
 
         try {

@@ -5,13 +5,14 @@ import { _x, _xlog, type XFrameScheduler, type XModule } from "@xpell/core";
 import { _xs } from "@xpell/node-core";
 import { _xu } from "@xpell/node-core";
 import { XWebServer } from "./XWebServer.js";
-import type { XWebRouteContributor, XWebSettings } from "./XWebServer.js";
+import type { XWebListeningInfo, XWebRouteContributor, XWebSettings, XWebStartOptions } from "./XWebServer.js";
 import { PingModule } from "../modules/PingModule.js";
 import { ServerXVMModule } from "../XVM/ServerXVMModule.js";
 import { setXEventManager, } from "@xpell/core";
 import { _xem, XEventManager } from "@xpell/node-core";
 import { XAI } from "../XAI/XAI.js";
 import FlowManagerModule from "../XFM/FlowManagerModule.js";
+import type { EntityProviderRegistry } from "../XEntityManager/EntityProviderRegistry.js";
 import { XEntityManager } from "../XEntityManager/XEntityManager.js";
 import { createPostgreSQLRuntime, type PostgreSQLRuntimeOptions } from "../XEntityManager/PostgreSQLRuntime.js";
 import type { PostgreSQLOwnerOptions } from "../XEntityManager/PostgreSQLOwnership.js";
@@ -48,9 +49,12 @@ export type XNodeOptions = {
     /** Server-owned EntityManager SQLite policy, separate from XDB storage. */
     _entity_sqlite?: { _require_full_durability?: boolean };
     /** Native trusted PostgreSQL placement, separate from XDB whole-entity storage. */
+    _entity_provider_registry?: EntityProviderRegistry;
     _entity_postgresql?: PostgreSQLRuntimeOptions;
     _modules?: XModule[];
     _routes?: XWebRouteContributor[];
+    _pre_routes?: XWebRouteContributor[];
+    _defer_web_start?: boolean;
 };
 
 class XNodeStartupError extends Error {
@@ -88,7 +92,11 @@ class XNodeStartupError extends Error {
  */
 export class XNode {
 
-    _web_server: XWebServer = new XWebServer();
+    _web_server: XWebServer = new XWebServer(() => {
+        if (this._defer_web_start && !this._starting_web) {
+            throw new XNodeStartupError("E_XNODE_WEB_DEFERRED", "Call XNode.startWeb() on the ready runtime.");
+        }
+    });
     _work_folder!: string;
     _started: boolean = false;
     _settings_events_bound: boolean = false;
@@ -100,6 +108,9 @@ export class XNode {
     private _stopping = false;
     private _terminal = false;
     private _startup?: Promise<void>;
+    private _defer_web_start = false;
+    private _starting_web = false;
+    private _web_start?: { options: XWebStartOptions; pending: Promise<XWebListeningInfo> };
     private _shutdown?: Promise<void>;
     private _cleanup?: Promise<void>;
     private _xdb_storage?: IXDBStorage;
@@ -207,13 +218,13 @@ export class XNode {
 
     }
 
-    private validateRouteContributors(routes: unknown): XWebRouteContributor[] {
+    private validateRouteContributors(routes: unknown, option = "_routes"): XWebRouteContributor[] {
         if (routes === undefined) return [];
 
         if (!Array.isArray(routes)) {
             throw new XNodeStartupError(
                 "E_XNODE_INVALID_ROUTES",
-                "XNode.start option '_routes' must be an array of route contributor functions.",
+                `XNode.start option '${option}' must be an array of route contributor functions.`,
                 {
                     _received_type: typeof routes
                 }
@@ -224,7 +235,7 @@ export class XNode {
             if (typeof routes[index] !== "function") {
                 throw new XNodeStartupError(
                     "E_XNODE_INVALID_ROUTE_CONTRIBUTOR",
-                    "XNode.start option '_routes' must contain only route contributor functions.",
+                    `XNode.start option '${option}' must contain only route contributor functions.`,
                     {
                         _index: index,
                         _received_type: typeof routes[index]
@@ -257,6 +268,7 @@ export class XNode {
         if (this._web_server._web_server?.listening || this._web_server._secured_web_server?.listening) {
             throw new XNodeStartupError("E_XNODE_LISTENER_IN_USE", "XNode cannot acquire an already-running web server.");
         }
+        this._defer_web_start = options._defer_web_start === true;
         const startup = this.startRuntime(options);
         this._startup = startup;
         try { await startup; }
@@ -276,6 +288,7 @@ export class XNode {
         try {
             this.validateApplicationModules(application_modules);
             const route_contributors = this.validateRouteContributors(options._routes);
+            const pre_route_contributors = this.validateRouteContributors(options._pre_routes, "_pre_routes");
             this._bootstrap_started = true;
 
             if (!this._settings_events_bound) {
@@ -297,14 +310,19 @@ export class XNode {
                 _work_folder: this._work_folder
             });
 
+            for (const route_contributor of pre_route_contributors) {
+                this._web_server.useRoutes(route_contributor, "pre");
+            }
             for (const route_contributor of route_contributors) {
                 this._web_server.useRoutes(route_contributor);
             }
             this._web_server.useRoutes((app) => {
                 mountFileServiceUploadRoutes(app, file_service);
             });
-            this._web_server.load();
-            await this._web_server.start();
+            if (!this._defer_web_start) {
+                this._web_server.load();
+                await this._web_server.start();
+            }
             if (this._stopping) throw new XNodeStartupError("E_XNODE_STOPPING", "XNode is stopping.");
             /* -------------------------------------------------- */
             /* XDB                                                */
@@ -347,6 +365,7 @@ export class XNode {
 
             await this.loadOwnedModule(new FlowManagerModule());
             this._entity_manager = new XEntityManager({
+                _entity_provider_registry: options._entity_provider_registry,
                 _provider_runtime_context: {
                     _postgresql: options._entity_postgresql ? createPostgreSQLRuntime(options._entity_postgresql) : undefined,
                     _work_folder:
@@ -381,6 +400,67 @@ export class XNode {
 
 
 
+
+    /**
+     * Bind the deferred web server after runtime boot and application admission.
+     * In deferred mode server:started reports graph readiness only.
+     */
+    async startWeb(options: XWebStartOptions = {}): Promise<XWebListeningInfo> {
+        if (!this._defer_web_start || !this._started || this._stopping || this._terminal) {
+            throw new XNodeStartupError("E_XNODE_WEB_NOT_READY", "Deferred XNode runtime is not ready to bind.");
+        }
+        const { _assert_admitted, _upgrades = [] } = options;
+        if ((_assert_admitted !== undefined && typeof _assert_admitted !== "function")
+            || !Array.isArray(_upgrades) || [..._upgrades].some(hook => typeof hook !== "function")) {
+            throw new TypeError("Invalid XNode.startWeb options");
+        }
+        if (this._web_start) {
+            const active = this._web_start.options;
+            if (active._assert_admitted !== _assert_admitted || active._upgrades?.length !== _upgrades.length
+                || _upgrades.some((hook, index) => hook !== active._upgrades?.[index])) {
+                throw new XNodeStartupError("E_XNODE_WEB_START_CONFLICT", "Deferred web start already has different options.");
+            }
+            return this._web_start.pending;
+        }
+
+        const selected = { _assert_admitted, _upgrades: [..._upgrades] };
+        const pending = Promise.resolve().then(() => this.bindDeferredWeb(selected));
+        this._web_start = { options: selected, pending };
+        return pending;
+    }
+
+    private async bindDeferredWeb(options: XWebStartOptions): Promise<XWebListeningInfo> {
+        try {
+            if (this._stopping) throw new XNodeStartupError("E_XNODE_STOPPING", "XNode is stopping.");
+            const web = this._web_server;
+            web.load();
+            this._starting_web = true;
+            let started: Promise<string>;
+            try { started = web.start(options); }
+            finally { this._starting_web = false; }
+            await started;
+            if (this._stopping) throw new XNodeStartupError("E_XNODE_STOPPING", "XNode is stopping.");
+
+            const http_address = web._web_server?.address();
+            const https_address = web._secured_web_server?.address();
+            if (!http_address || typeof http_address === "string" || https_address === null
+                || typeof https_address === "string") {
+                throw new XNodeStartupError("E_XNODE_WEB_ADDRESS", "Native listener address is unavailable.");
+            }
+            return {
+                _host: web._web_settings["listen-host"],
+                _port: http_address.port,
+                _http_address: http_address,
+                ...(https_address && { _https_port: https_address.port, _https_address: https_address }),
+            };
+        } catch (error) {
+            try { await this.stop(); }
+            catch (cleanup_error) {
+                throw new AggregateError([error, cleanup_error], "XNode web startup and cleanup failed");
+            }
+            throw error;
+        }
+    }
 
     /**
      * Fence new work immediately, close owned resources, and settle an in-progress

@@ -5,12 +5,16 @@ import { Pool, type PoolClient, type PoolConfig } from "pg";
 import type { EntityPhysicalIdentity, EntityStorageScope } from "./EntityProvider.js";
 import { resolve_entity_scope_identity } from "./EntityScope.js";
 import { canonicalJSON, definitionDigest, digest, pgError, quote, physicalTableNames } from "./PostgreSQLValues.js";
-import type { NativePostgreSQLOwner, PostgreSQLOwnerOptions } from "./PostgreSQLOwnership.js";
+import type { NativePostgreSQLOwner, PostgreSQLOwnerOptions, OwnerRegistration } from "./PostgreSQLOwnership.js";
 
 export type PostgreSQLConnectionOptions = {
     _connection_string_env: string; _database: string; _schema: string; _expected_store_id: string;
-    _expected_inventory_sha256: string; _expected_schema_version?: 1 | 2 | 3 | 4;
-    _tls: { _mode: "verify" | "isolated-loopback"; _ca_file?: string };
+    _expected_inventory_sha256: string; _expected_schema_version?: 1 | 2 | 3 | 4 | 5;
+    _tls: {
+        _mode: "verify" | "isolated-loopback"; _ca_file?: string;
+        /** Original pinned public certificate bytes, used only to verify existing v4 recovery evidence. */
+        _previous_ca_file?: string;
+    };
     _pool?: { _max?: number; _max_waiting?: number };
     _timeouts?: { _acquire_ms?: number; _connect_ms?: number; _statement_ms?: number; _lock_ms?: number; _idle_transaction_ms?: number; _idle_ms?: number; _drain_ms?: number };
 };
@@ -46,15 +50,16 @@ function limitsFor(c: PostgreSQLConnectionOptions): Limits {
 
 /** Internal only. Native maintenance APIs use the same strict connection parser. */
 export function poolConfiguration(c: PostgreSQLConnectionOptions): PoolConfig {
+    if (c._expected_schema_version===5 && c._tls?._mode!=="isolated-loopback") throw pgError("CONFIG");
     allowedProperties(c, ["_connection_string_env", "_database", "_schema", "_expected_store_id", "_expected_inventory_sha256", "_expected_schema_version", "_tls", "_pool", "_timeouts"]);
-    allowedProperties(c._tls, ["_mode", "_ca_file"]);
+    allowedProperties(c._tls, ["_mode", "_ca_file", "_previous_ca_file"]);
     if (c._tls._ca_file !== undefined && typeof c._tls._ca_file !== "string") throw pgError("CONFIG");
     if (c._pool !== undefined) allowedProperties(c._pool, ["_max", "_max_waiting"]);
     if (c._timeouts !== undefined) allowedProperties(c._timeouts, ["_acquire_ms", "_connect_ms", "_statement_ms", "_lock_ms", "_idle_transaction_ms", "_idle_ms", "_drain_ms"]);
     for (const options of [c._pool, c._timeouts]) for (const v of Object.values(options ?? {})) if (v !== undefined && (typeof v !== "number" || !Number.isFinite(v))) throw pgError("CONFIG");
     safeIdentifier(c._database); safeIdentifier(c._schema);
     if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(c._expected_store_id) || !/^[a-f0-9]{64}$/.test(c._expected_inventory_sha256)
-        || ![1, 2, 3, 4].includes(c._expected_schema_version ?? 1) || !/^[A-Z][A-Z0-9_]*$/.test(c._connection_string_env)) throw pgError("CONFIG");
+        || ![1, 2, 3, 4, 5].includes(c._expected_schema_version ?? 1) || !/^[A-Z][A-Z0-9_]*$/.test(c._connection_string_env)) throw pgError("CONFIG");
     const secret = process.env[c._connection_string_env];
     if (!secret) throw pgError("CONFIG");
     let url: URL;
@@ -63,6 +68,8 @@ export function poolConfiguration(c: PostgreSQLConnectionOptions): PoolConfig {
         || decodeURIComponent(url.pathname.slice(1)) !== c._database) throw pgError("CONFIG");
     const policy = c._tls;
     if (!policy || !["verify", "isolated-loopback"].includes(policy._mode)) throw pgError("CONFIG");
+    if (policy._previous_ca_file !== undefined && (policy._mode !== "verify" || !policy._ca_file ||
+        typeof policy._previous_ca_file !== "string" || !policy._previous_ca_file)) throw pgError("CONFIG");
     if (policy._mode === "isolated-loopback" && !["127.0.0.1", "[::1]"].includes(url.hostname)) throw pgError("CONFIG");
     let ssl: PoolConfig["ssl"];
     try { ssl = policy._mode === "verify" ? { rejectUnauthorized: true, ...(policy._ca_file ? { ca: fs.readFileSync(policy._ca_file, "utf8") } : {}) } : false; }
@@ -94,6 +101,10 @@ export class PostgreSQLRuntime {
     #appContexts = new Map<string, Entry>();
     #forced = new WeakSet<PoolClient>();
     #errorHandlers = new WeakMap<PoolClient, () => void>();
+    #readPools = new Map<Entry, Promise<void> | Pool>();
+    #renewable = new WeakSet<Entry>();
+    #connected = new WeakMap<Entry, Set<number>>();
+    #shared = new Map<Entry, () => Promise<void>>();
     #owners = new Map<Entry, NativePostgreSQLOwner>();
     #closedEntries = new Set<Entry>();
     #entryClosures = new Map<Entry, Promise<void>>();
@@ -121,7 +132,11 @@ export class PostgreSQLRuntime {
                     entry = { config, limits, pool: new Pool(poolConfig), admitted: 0, clients: new Set(), idleFailures: 0,
                         connectionString: poolConfig.connectionString! };
                     const owned = entry;
-                    owned.pool.on("error", () => { owned.idleFailures++; this.#owners.get(owned)?.revoke(); });
+                    const connected = new Set<number>();
+                    this.#connected.set(owned, connected);
+                    owned.pool.on("connect", c => connected.add((c as any).processID));
+                    owned.pool.on("remove", c => connected.delete((c as any).processID));
+                    owned.pool.on("error", () => { owned.idleFailures++; if (!this.#renewable.has(owned)) this.#owners.get(owned)?.revoke(); });
                     physical.set(key, entry);
                     storeIdentities.add(config._expected_store_id);
                 }
@@ -156,7 +171,9 @@ export class PostgreSQLRuntime {
     requiredEntityIdentities() { return [...this.#placements.keys()]; }
 
     /** Native manager bridge. Never present on the public runtime handle. */
-    async acquireStoreOwner(options: PostgreSQLOwnerOptions, identities: readonly EntityPhysicalIdentity[]) {
+    async acquireStoreOwner(options: PostgreSQLOwnerOptions, identities: readonly EntityPhysicalIdentity[], registration?: OwnerRegistration) {
+        // The raw recovery controller has no application registrations.
+        if (!registration && !options._restore_verification_only && !options._restore_source) throw pgError("NOT_READY");
         const entry = this.#entries.get(options._connection);
         if (!entry || this.#closed || this.#closedEntries.has(entry) || this.#owners.has(entry) || this.#ownerAcquiring.has(entry) ||
             !identities.length || identities.some(i => this.#entry(i) !== entry) ||
@@ -165,7 +182,13 @@ export class PostgreSQLRuntime {
         const attempt = Promise.resolve().then(async () => {
             const { NativePostgreSQLOwner } = await import("./PostgreSQLOwnership.js");
             const owner = await NativePostgreSQLOwner.acquire({ _runtime: this, _connection: entry.config, _identities: identities,
-                _runtime_connection_string: entry.connectionString,
+                _runtime_connection_string: entry.connectionString, _registration: registration,
+                _verify_runtime: async () => this.withClient(identities[0], async client => {
+                    const actual = (await client.query("SELECT current_user AS role, session_user AS login")).rows[0];
+                    if (actual.role !== decodeURIComponent(new URL(entry.connectionString).username) ||
+                        actual.login !== actual.role) throw pgError("ROLE");
+                }),
+                _table: identity => this.physicalTable(identity),
                 _is_closed: () => this.#closed || this.#closedEntries.has(entry),
                 _drain_close: () => this.#closeEntry(entry) }, options);
             if (this.#closed || this.#closedEntries.has(entry)) { owner.revoke(); await owner.closeSession(); throw pgError("UNAVAILABLE"); }
@@ -241,15 +264,72 @@ export class PostgreSQLRuntime {
     async #verify(client: PoolClient, entry: Entry) {
         const c = entry.config, l = entry.limits;
         await client.query("SELECT set_config('search_path','pg_catalog',false), set_config('TimeZone','UTC',false), set_config('synchronous_commit','on',false), set_config('statement_timeout',$1,false), set_config('lock_timeout',$2,false), set_config('idle_in_transaction_session_timeout',$3,false)", [String(l.statement), String(l.lock), String(l.idleTransaction)]);
-        const settings = (await client.query("SELECT current_setting('server_version_num') AS version, current_setting('server_encoding') AS encoding, current_setting('fsync') AS fsync, current_setting('full_page_writes') AS full_pages, current_setting('synchronous_commit') AS synchronous, r.rolsuper,r.rolcreatedb,r.rolcreaterole,r.rolreplication,r.rolbypassrls FROM pg_roles r WHERE r.rolname=current_user")).rows[0];
+        // Keep role admission ahead of ep_store. A missing SELECT grant must
+        // not mask a role or durability violation on the same checkout.
+        const settings = (await client.query(`SELECT current_setting('server_version_num') AS version,
+            current_setting('server_encoding') AS encoding, current_setting('fsync') AS fsync,
+            current_setting('full_page_writes') AS full_pages, current_setting('synchronous_commit') AS synchronous,
+            r.rolsuper,r.rolcreatedb,r.rolcreaterole,r.rolreplication,r.rolbypassrls,
+            has_database_privilege(current_user,current_database(),'CREATE,TEMP') AS unsafe
+            FROM pg_roles r WHERE r.rolname=current_user`)).rows[0];
         if (settings.version !== "170012" || settings.encoding !== "UTF8" || settings.fsync !== "on" || settings.full_pages !== "on" || settings.synchronous !== "on") throw pgError("DURABILITY");
-        if ([settings.rolsuper, settings.rolcreatedb, settings.rolcreaterole, settings.rolreplication, settings.rolbypassrls].some(Boolean)) throw pgError("ROLE");
-        if ((await client.query("SELECT has_database_privilege(current_user,current_database(),'CREATE,TEMP') AS unsafe")).rows[0].unsafe) throw pgError("ROLE");
-        const meta = (await client.query(`SELECT store_id, schema_version, inventory_sha256 FROM ${pgNamespace(c._schema, "ep_store")} WHERE singleton=TRUE`)).rows;
+        if ([settings.rolsuper, settings.rolcreatedb, settings.rolcreaterole, settings.rolreplication, settings.rolbypassrls, settings.unsafe].some(Boolean)) throw pgError("ROLE");
+        const meta = (await client.query(`SELECT s.store_id, s.schema_version, s.inventory_sha256, n.oid AS namespace_id,
+            has_schema_privilege(current_user,n.oid,'CREATE') AS create_schema, pg_has_role(current_user,n.nspowner,'MEMBER') AS owner
+            FROM ${pgNamespace(c._schema, "ep_store")} s LEFT JOIN pg_namespace n ON n.nspname=$1
+            WHERE s.singleton=TRUE`, [c._schema])).rows;
         if (meta.length !== 1 || meta[0].store_id !== c._expected_store_id || meta[0].schema_version !== (c._expected_schema_version ?? 1)
             || meta[0].inventory_sha256 !== c._expected_inventory_sha256) throw pgError("STORE_IDENTITY");
-        const privilege = (await client.query("SELECT has_schema_privilege(current_user,$1,'CREATE') AS create_schema, pg_has_role(current_user,n.nspowner,'MEMBER') AS owner FROM pg_namespace n WHERE n.nspname=$1", [c._schema])).rows[0];
-        if (!privilege || privilege.create_schema || privilege.owner) throw pgError("ROLE");
+        if (!meta[0].namespace_id || meta[0].create_schema !== false || meta[0].owner !== false) throw pgError("ROLE");
+    }
+
+    /** Native control plane only. Keep the strict writer pool and its checks intact. */
+    sharedLifecycle(ids: EntityPhysicalIdentity[], size: number, stop: () => Promise<void>, renewable = false) {
+        const e = this.#entry(ids[0]), c = e.config;
+        const uri = new URL(e.connectionString), config = poolConfiguration(c);
+        if (this.#shared.has(e) || this.#readPools.has(e) || e.admitted || !this.#owners.has(e) ||
+            ids.some(i => this.#entry(i) !== e || i._storage_scope !== "app") ||
+            c._expected_schema_version !== 4 || c._tls._mode !== "verify" || !c._tls._ca_file ||
+            (renewable ? (size!==2 || e.limits.max>2) :
+              (uri.hostname !== "127.0.0.1" || !uri.port || uri.port === "5432" || !/^ep73_[a-f0-9]{16}$/.test(c._database))) ||
+            config.connectionString !== e.connectionString || !Number.isInteger(size) || size < 2 || size > 16 ||
+            e.limits.max > 16) throw pgError("CONFIG");
+        this.#shared.set(e, stop);
+        if (renewable) this.#renewable.add(e);
+        return { schema:c._schema, connected:this.#connected.get(e)!, writers: e.pool, count: e.limits.max, timeout: e.limits.statement,
+            readers: renewable ? e.pool : new Pool({ ...config, max: size, idleTimeoutMillis: 0, application_name: "xpell-managed-v2" }),
+            verify: (client: PoolClient) => this.#verify(client, e) };
+    }
+
+    /** One-way reservation, exclusively for the controlled v4 synthetic fixture. */
+    reserveFixtureReader(identity: EntityPhysicalIdentity) {
+        const entry = this.#entry(identity), config = entry.config, owner = this.#owners.get(entry);
+        const policy = owner?.policies.get(identity._physical_identity);
+        const endpoint = new URL(entry.connectionString);
+        if (!owner || !policy || policy._ordinary_write || policy._unit_write || !owner.frame._incarnation ||
+            this.#placements.size !== 1 || this.#shared.has(entry) || this.#readPools.has(entry) || entry.admitted ||
+            identity._storage_scope !== "app" || identity._logical_entity_id !== "reference" ||
+            config._expected_schema_version !== 4 || config._tls._mode !== "verify" ||
+            endpoint.hostname !== "127.0.0.1" || !endpoint.port || endpoint.port === "5432" ||
+            !/^ep73_[0-9a-f]{16}$/.test(config._database)) throw pgError("CONFIG");
+        owner.finalCheck();
+        const options = poolConfiguration(config);
+        if (options.connectionString !== entry.connectionString) throw pgError("CONFIG");
+        const pool = new Pool({ ...options, max: 1, idleTimeoutMillis: 0, application_name: "issue248-private" });
+        this.#readPools.set(entry, pool);
+        return {
+            pool, owner, role: owner.runtimeRole(), statement: entry.limits.statement,
+            verify: (client: PoolClient) => this.#verify(client, entry),
+            close: () => this.#closeReader(entry)
+        };
+    }
+
+    #closeReader(entry: Entry) {
+        const pool = this.#readPools.get(entry);
+        if (!pool || pool instanceof Promise) return pool;
+        const closing = pool.end();
+        this.#readPools.set(entry, closing);
+        return closing;
     }
 
     async #checkout(entry: Entry, attempt: CheckoutAttempt) {
@@ -272,6 +352,7 @@ export class PostgreSQLRuntime {
 
     async withClient<T>(identity: EntityPhysicalIdentity, action: (client: PoolClient) => Promise<T>): Promise<T> {
         const e = this.#entry(identity);
+        if (this.#readPools.has(e)) throw pgError("UNAVAILABLE");
         if (e.admitted >= e.limits.max + e.limits.waiting) throw pgError("POOL_SATURATED");
         e.admitted++;
         let client: PoolClient | undefined, timer: ReturnType<typeof setTimeout> | undefined;
@@ -338,7 +419,7 @@ export class PostgreSQLRuntime {
         const closing = Promise.resolve().then(async () => {
             let timer: ReturnType<typeof setTimeout> | undefined;
             try {
-                await Promise.race([e.pool.end(), new Promise<never>((_, reject) => { timer = setTimeout(() => {
+                await Promise.race([Promise.all([e.pool.end(), this.#closeReader(e), this.#shared.get(e)?.()]), new Promise<never>((_, reject) => { timer = setTimeout(() => {
                     for (const c of e.clients) this.#destroy(e, c);
                     reject(pgError("DRAIN_TIMEOUT"));
                 }, e.limits.drain); })]);

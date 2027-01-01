@@ -104,9 +104,16 @@ export {
   XWebServer,
   type XWebRequest,
   type XWebRouteContributor,
+  type XWebListeningInfo,
+  type XWebOwnedUpgradeResource,
+  type XWebStartOptions,
+  type XWebUpgradeContext,
+  type XWebUpgradeContributor,
 } from "./XServer/XWebServer.js";
 export { XNode, type XNodeOptions } from "./XServer/XNode.js";
 export { createPostgreSQLRuntime } from "./XEntityManager/PostgreSQLRuntime.js";
+export { initializeMongoAtomicStore } from "./XEntityManager/MongoEntityProvider.js";
+export type { MongoAtomicPolicy } from "./XEntityManager/MongoLocalUnit.js";
 export type { PostgreSQLOwnerOptions, PostgreSQLOwnerPolicy, PostgreSQLStoreOwner, PostgreSQLWritePause } from "./XEntityManager/PostgreSQLOwnership.js";
 export { assertPostgreSQLStoreOwner } from "./XEntityManager/PostgreSQLOwnership.js";
 export { inspectPostgreSQLStore, dumpPostgreSQLStore, restorePostgreSQLStore } from "./XEntityManager/PostgreSQLNativeBackup.js";
@@ -114,10 +121,13 @@ export type { PostgreSQLNativeSnapshot, PostgreSQLNativeTool, PostgreSQLPausedSt
 export { inspectPostgreSQLSource, retirePostgreSQLSource, verifyPostgreSQLSourceRetirement, assertPostgreSQLSourceRetired, selectPostgreSQLRestoreTarget, verifyPostgreSQLTargetAdmission } from "./XEntityManager/PostgreSQLSourceRetirement.js";
 export type { PostgreSQLSourceAnchor, PostgreSQLRetirementProof, PostgreSQLSourceAuthority, PostgreSQLRestoreOrigin, PostgreSQLTargetAdmission } from "./XEntityManager/PostgreSQLSourceRetirement.js";
 export type { PostgreSQLRuntimeOptions, PostgreSQLRuntimeHandle, PostgreSQLConnectionOptions, PostgreSQLPlacement } from "./XEntityManager/PostgreSQLRuntime.js";
+export type { PostgreSQLTracking } from "./XEntityManager/PostgreSQLChanges.js";
+export { migrateTrackedStore, inspectTrackedStore, certifyTrackedStore } from "./XEntityManager/PostgreSQLSchema.js";
 export { initializePostgreSQLStore, migratePostgreSQLStore, postgresqlInventory, provisionPostgreSQLOwnerRole, provisionPostgreSQLBackupRole, provisionPostgreSQLRestoredRoles, provisionPostgreSQLVerificationRole, admitPostgreSQLRestoredTarget } from "./XEntityManager/PostgreSQLSchema.js";
 export type { PostgreSQLStoreEntity, PostgreSQLMaintenanceOptions } from "./XEntityManager/PostgreSQLSchema.js";
 export { resolve_entity_scope_identity } from "./XEntityManager/EntityScope.js";
-export type { EntityPhysicalIdentity, EntityStorageScope } from "./XEntityManager/EntityProvider.js";
+export { EntityProviderRegistry, type EntityProviderDescriptor } from "./XEntityManager/EntityProviderRegistry.js";
+export type { EntityProvider, EntityProviderType, EntityProviderConstructionOptions, EntityPhysicalIdentity, EntityStorageScope } from "./XEntityManager/EntityProvider.js";
 export { bindEntityLocalUnit } from "./XEntityManager/XEntityManager.js";
 export { bindEntityHistoricalImport } from "./XEntityManager/XEntityManager.js";
 export { ENTITY_HISTORICAL_IMPORT_CAPABILITIES, ENTITY_HISTORICAL_IMPORT_RUNTIME } from "./XEntityManager/EntityHistoricalImport.js";
@@ -202,3 +212,6 @@ export type {
   XpellFileScopeContext,
 } from "@xpell/file-service/server";
 export type { XpellResolvedFileV1 } from "@xpell/file-service/server";
+
+export { bindManagedReads } from "./XEntityManager/XEntityManager.js";
+export { assertManagedReads, type ManagedReads, type ManagedBinding, type ReadGroup, type ReadSnapshot } from "./XEntityManager/ManagedReads.js";

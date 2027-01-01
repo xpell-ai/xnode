@@ -22,9 +22,17 @@ const probe = mkdtempSync(join(consumer, '.xnode-types-'));
 try {
     const entry = join(probe, 'index.mts');
     writeFileSync(entry, [
-        'import { XNode, type XNodeOptions } from "@xpell/node";',
-        'export const options: XNodeOptions = {};',
+        'import { XNode, XWebServer, type XNodeOptions, type XWebListeningInfo, type XWebStartOptions } from "@xpell/node";',
+        'import type { XWebRouteContributor, XWebOwnedUpgradeResource, XWebUpgradeContext, XWebUpgradeContributor } from "@xpell/node";',
+        'const route: XWebRouteContributor = app => { app.disable("x-powered-by"); };',
+        'const resource: XWebOwnedUpgradeResource = { close() {} };',
+        'const upgrade: XWebUpgradeContributor = (context: XWebUpgradeContext) => { context.own(resource); };',
+        'export const options: XNodeOptions = { _defer_web_start: true, _pre_routes: [route], _routes: [route] };',
         'export const node: XNode = new XNode();',
+        'export const web: XWebServer = new XWebServer();',
+        'export function bind(options: XWebStartOptions = { _upgrades: [upgrade] }): Promise<XWebListeningInfo> {',
+        '  return node.startWeb(options);',
+        '}',
         '',
     ].join('\n'));
     const result = spawnSync(process.execPath, [compiler, '--noEmit', '--strict', '--target', 'ES2022',

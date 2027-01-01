@@ -3,20 +3,24 @@ import { _x } from '../dist/index.js';
 import { XEntityManager } from '../dist/XEntityManager/XEntityManager.js';
 import { fixture } from './postgresql-fixture.mjs';
 import { unitDefinition } from './postgresql-local-unit-fixture.mjs';
-import { migratePostgreSQLStore, provisionPostgreSQLOwnerRole } from '../dist/XEntityManager/PostgreSQLSchema.js';
+import { migrateTrackedStore, migratePostgreSQLStore, provisionPostgreSQLOwnerRole } from '../dist/XEntityManager/PostgreSQLSchema.js';
 
 let manager;
 export async function ownerFixture(t, input = {}) {
   const definitions = input.definitions ?? ['effects','receipts','keys','reference'].map(name => unitDefinition(name, name === 'receipts'));
-  const f = await fixture(t, definitions, { nativeOwnerRole: true, nativeBackupRole: input.backup === true, nativeVerificationRole:input.version===4 });
+  const f = await fixture(t, definitions, { connection: input.connection, nativeOwnerRole: true, nativeBackupRole: input.backup === true, nativeVerificationRole:input.version>=4 });
   await migratePostgreSQLStore({ ...f.maintenance, _from_version: 1, _to_version: 2 });
   await migratePostgreSQLStore({ ...f.maintenance, _connection: { ...f.maintenance._connection, _expected_schema_version: 2 }, _from_version: 2, _to_version: 3 });
   let maintenance = { ...f.maintenance, _connection: { ...f.maintenance._connection, _expected_schema_version: 3 } };
-  if(input.version===4) {
+  if(input.version===4||input.version===5) {
     await migratePostgreSQLStore({...maintenance,_from_version:3,_to_version:4,_owner_role:f.leaseRole,_authorize_recovery_migration:true});
     maintenance={...maintenance,_connection:{...maintenance._connection,_expected_schema_version:4}};
   }
   await provisionPostgreSQLOwnerRole({ ...maintenance, _owner_role: f.leaseRole, _authorize_owner_role: true });
+  if(input.version===5) {
+    await migrateTrackedStore({...maintenance,_tracking:input.tracking,_owner_role:f.leaseRole,_authorize_tracking:true});
+    maintenance={...maintenance,_connection:{...maintenance._connection,_expected_schema_version:5}};
+  }
   const config = structuredClone(f.runtimeOptions); config._connections.primary._expected_schema_version = input.version??3;
   const handle = f.runtime(config), context = { ...f.context, _postgresql: handle };
   if (!manager) { manager = new XEntityManager({ _provider_runtime_context: context }); await _x.loadModuleAsync(manager); }

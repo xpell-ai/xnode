@@ -2,7 +2,7 @@ import { XError } from "@xpell/core";
 
 import type { PostgreSQLRuntimeHandle } from "./PostgreSQLRuntime.js";
 
-export type EntityProviderType = "xdb" | "memory" | "sqlite" | "mongo" | "postgresql";
+export type EntityProviderType = "xdb" | "memory" | "sqlite" | "mongo" | "postgresql" | `ext-${string}`;
 
 export type EntityStorageScope = "global" | "app" | "server";
 
