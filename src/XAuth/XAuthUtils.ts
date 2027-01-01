@@ -15,6 +15,12 @@ const DEFAULT_MCP_OAUTH_ACCESS_TOKEN_EXPIRES_IN = "15m";
 const DEFAULT_ISSUER = "xpell-node";
 const API_KEY_RANDOM_BYTES = 32;
 const SCRYPT_KEY_LENGTH = 32;
+const BROWSER_SESSION_PREFIX = "xauth-session:";
+const native_browser_sessions = new Map<string, number>();
+
+export const XAUTH_DEV_USER_ID = "dev-user";
+export const XAUTH_DEV_ACCOUNT_ID = "dev-account";
+export const XAUTH_DEV_CLEARANCE_LEVEL = 100;
 
 export const XAUTH_ERR = {
   INVALID_CREDENTIALS: "E_XAUTH_INVALID_CREDENTIALS",
@@ -111,14 +117,23 @@ export function sign_jwt(
   claims: XAuthJWTClaims,
   config: XAuthJWTConfig = get_jwt_config()
 ): string {
+  if (typeof claims.jti === "string" && claims.jti.startsWith(BROWSER_SESSION_PREFIX)) {
+    throw xauth_unauthorized("Reserved browser session identifier", XAUTH_ERR.INVALID_PARAM);
+  }
+  return sign_jwt_payload(create_jwt_payload(claims, config), config);
+}
+
+function create_jwt_payload(claims: XAuthJWTClaims, config: XAuthJWTConfig): XAuthJWTPayload {
   const now = Math.floor(Date.now() / 1000);
-  const payload: XAuthJWTPayload = {
+  return {
     ...claims,
     iss: config._issuer,
     iat: now,
     exp: now + parse_expires_in(config._expires_in)
   };
+}
 
+function sign_jwt_payload(payload: XAuthJWTPayload, config: XAuthJWTConfig): string {
   const header = {
     alg: "HS256",
     typ: "JWT"
@@ -131,6 +146,63 @@ export function sign_jwt(
 
   const signature = sign(unsigned, config._secret);
   return `${unsigned}.${signature}`;
+}
+
+export function issue_native_browser_session(): { token: string; payload: XAuthJWTPayload } {
+  const config = get_jwt_config();
+  const payload = create_jwt_payload({
+    _user_id: XAUTH_DEV_USER_ID,
+    _account_id: XAUTH_DEV_ACCOUNT_ID,
+    _clearance_level: XAUTH_DEV_CLEARANCE_LEVEL,
+    _auth_type: "jwt",
+  }, config);
+  if (!Number.isFinite(payload.exp) || payload.exp <= payload.iat) {
+    throw xauth_unauthorized("Token expired", XAUTH_ERR.INVALID_TOKEN);
+  }
+  return register_native_browser_session(payload, config);
+}
+
+export function bind_native_browser_login(token: string): { token: string; payload: XAuthJWTPayload } {
+  const config = get_jwt_config();
+  const payload = verify_jwt(token, config);
+  if (is_native_browser_session(payload)) return { token, payload };
+  if (payload._token_purpose === "mcp" || payload._audience === "mcp") {
+    throw xauth_unauthorized("Browser session required", XAUTH_ERR.INVALID_TOKEN);
+  }
+  return register_native_browser_session(payload, config);
+}
+
+function register_native_browser_session(payload: XAuthJWTPayload, config: XAuthJWTConfig) {
+  const now = Math.floor(Date.now() / 1000);
+  for (const [id, expires_at] of native_browser_sessions) {
+    if (expires_at <= now) native_browser_sessions.delete(id);
+  }
+  const jti = BROWSER_SESSION_PREFIX + crypto.randomUUID();
+  const session: XAuthJWTPayload = { ...payload, _token_purpose: "session", _audience: "browser", jti };
+  const token = sign_jwt_payload(session, config);
+  native_browser_sessions.set(jti, session.exp);
+  return { token, payload: session };
+}
+
+export function revoke_native_browser_session(token: string): void {
+  try {
+    const payload = verify_jwt(token);
+    if (is_native_browser_session(payload)) {
+      native_browser_sessions.delete(payload.jti);
+    }
+  } catch {
+    // Logout is idempotent for missing, expired, and invalid credentials.
+  }
+}
+
+export function is_native_browser_session(payload: XAuthJWTPayload): payload is XAuthJWTPayload & { jti: string } {
+  return payload.jti?.startsWith(BROWSER_SESSION_PREFIX) === true;
+}
+
+export function is_jwt_current(payload: XAuthJWTPayload): boolean {
+  return payload.exp > Math.floor(Date.now() / 1000) &&
+    (!is_native_browser_session(payload) ||
+      native_browser_sessions.get(payload.jti) === payload.exp);
 }
 
 export function verify_jwt(
@@ -175,6 +247,7 @@ export function verify_jwt(
     throw xauth_unauthorized("Invalid token payload", XAUTH_ERR.INVALID_TOKEN);
   }
 
+  const safe_claims = pick_safe_jwt_claims(payload);
   const verified_payload: XAuthJWTPayload = {
     _user_id: payload._user_id,
     _account_id: payload._account_id,
@@ -182,11 +255,20 @@ export function verify_jwt(
     _auth_type: "jwt",
     iat: payload.iat as number,
     exp: payload.exp,
-    ...pick_safe_jwt_claims(payload)
+    ...safe_claims
   };
 
   if (typeof payload.iss === "string") {
     verified_payload.iss = payload.iss;
+  }
+
+  const legacy_native_session =
+    verified_payload._user_id === XAUTH_DEV_USER_ID &&
+    verified_payload._account_id === XAUTH_DEV_ACCOUNT_ID &&
+    verified_payload._clearance_level === XAUTH_DEV_CLEARANCE_LEVEL &&
+    Object.keys(safe_claims).length === 0;
+  if (legacy_native_session || !is_jwt_current(verified_payload)) {
+    throw xauth_unauthorized("Browser session is no longer active", XAUTH_ERR.INVALID_TOKEN);
   }
 
   return verified_payload;

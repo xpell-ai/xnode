@@ -20,7 +20,7 @@ import { _xlog, _xu } from "@xpell/core";
 
 import type { WHContext, WHEnvelope, WHEvt, WHEventPayload } from "./wh.types.js";
 import { parseEnvelope, stringifyEnvelope, makeHello, makeEvt } from "./wh.codec.js";
-import { handleEnvelope, type WHGatewayOptions } from "./wh.gateway.js";
+import { handleEnvelope, resolveReqAuth, type WHGatewayOptions } from "./wh.gateway.js";
 import WHSession from "./wh.session.js";
 import { whInternal } from "./wh.errors.js";
 
@@ -28,7 +28,10 @@ import { whInternal } from "./wh.errors.js";
 /* Types                                                                      */
 /* -------------------------------------------------------------------------- */
 
+export const whNativeRequestContext = Symbol("Wormholes native request context");
+
 export type WHWSServerOptions = WHGatewayOptions & {
+  [whNativeRequestContext]?: true;
   _path?: string;
   _max_payload_bytes?: number;
   _log_connect?: boolean;
@@ -112,33 +115,6 @@ function safeMetaForLog(meta: WHContext["_meta"]): WHContext["_meta"] {
   return safe_meta;
 }
 
-async function resolveReqAuth(env: WHEnvelope<any>, ctx: WHContext, opts: WHGatewayOptions): Promise<void> {
-  if (!opts._auth) return;
-
-  const env_token = typeof env._token === "string" && env._token.trim()
-    ? env._token.trim()
-    : undefined;
-  const token = env_token ?? ctx._meta?._token;
-  if (!token) return;
-
-  try {
-    const auth = await opts._auth({ _token: token }, ctx);
-    ctx._auth = auth?._authenticated === true
-      ? {
-        _authenticated: true,
-        _clearance_level: auth._clearance_level,
-        _user_id: auth._user_id,
-        _account_id: auth._account_id,
-        _agent_id: auth._agent_id,
-        _auth_type: auth._auth_type,
-      }
-      : { _authenticated: false };
-    if (auth?._sid) ctx._sid = auth._sid;
-  } catch {
-    ctx._auth = { _authenticated: false };
-  }
-}
-
 /* -------------------------------------------------------------------------- */
 /* Server                                                                     */
 /* -------------------------------------------------------------------------- */
@@ -191,6 +167,17 @@ export function createWormholesWSServer(
 
     const conn: WHWSConn = { _ws: ws, _session: session, _ctx: ctx };
     connections.set(wid, conn);
+    let message_version = 0;
+    let auth_version = 0;
+
+    function commitAuth(request_ctx: WHContext, version: number): void {
+      if (version < auth_version) return;
+      auth_version = version;
+      ctx._auth = request_ctx._auth;
+      ctx._sid = request_ctx._sid;
+      if (ctx._sid) session.setSid(ctx._sid);
+      if (ctx._auth) session.setAuth(ctx._auth);
+    }
 
     if (logConnect) {
       _xlog.log(`[WH/WS] connect wid=${wid} ip=${ctx._meta?._ip ?? "-"} ua=${ctx._meta?._user_agent ?? "-"}`);
@@ -227,13 +214,25 @@ export function createWormholesWSServer(
       try {
         const env = parseEnvelope(raw);
 
-        if (session._sid) ctx._sid = session._sid;
-        await resolveReqAuth(env, ctx, opts);
-
-        const out = await handleEnvelope(env, ctx, opts);
-
-        if (ctx._sid) session.setSid(ctx._sid);
-        if (ctx._auth) session.setAuth(ctx._auth);
+        let out: WHEnvelope<any> | null;
+        if (opts[whNativeRequestContext]) {
+          // The native verifier and dispatch must see the same request identity,
+          // even while another frame's credential or policy is being resolved.
+          const version = ++message_version;
+          const request_ctx = { ...ctx, _meta: { ...ctx._meta } };
+          if (env._kind === "REQ" && await resolveReqAuth(env, request_ctx, opts)) {
+            commitAuth(request_ctx, version);
+          }
+          out = await handleEnvelope(env, request_ctx, opts);
+          if (env._kind === "AUTH") commitAuth(request_ctx, version);
+        } else {
+          // Custom authenticators can intentionally bind state to the connection context.
+          if (session._sid) ctx._sid = session._sid;
+          await resolveReqAuth(env, ctx, opts);
+          out = await handleEnvelope(env, ctx, opts);
+          if (ctx._sid) session.setSid(ctx._sid);
+          if (ctx._auth) session.setAuth(ctx._auth);
+        }
 
         if (!out) return;
 

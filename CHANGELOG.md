@@ -4,6 +4,8 @@
 
 Includes the reviewed SQLite, Wormholes and XNet host-side lifecycle changes. Uses File Service 2.1.0 in this release train.
 
+- Native XAuth logout revokes the current browser session. The built-in Wormholes REST and WebSocket paths check authorization against the current credential before executing protected commands. Users with an older native browser session must sign in after upgrade. See [native session lifetime and process boundaries](docs/security.md#authentication).
+
 ## [2.0.8] — 2026-11-13 (unreleased candidate)
 
 - Compared with public 2.0.7 declarations: add structured AI messages/tools, _continuation_ref, optional generation recovery and document extraction contracts.
