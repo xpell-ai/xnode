@@ -1,4 +1,5 @@
 import { openManagedReads, type ManagedBinding } from "./ManagedReads.js";
+import { captureChanges } from "./PostgreSQLChanges.js";
 import { randomUUID } from "node:crypto";
 import bcrypt from "bcryptjs";
 import type { PoolClient } from "pg";
@@ -246,11 +247,13 @@ export class PostgreSQLEntityProvider implements EntityProvider {
     #columns() { return recordColumns(this.#layout); }
     #values(record: any) { return recordValues(this.#layout, record); }
 
+    #tracked() { return this.#runtime.localUnitStore([this.#identity])._schema_version===5; }
     async add(input: any) {
         const record = await prepareRecord(this.#layout, input);
         return this.#operation(true, async client => {
             const columns = [this.#layout._row_key, ...this.#columns()], values = [randomUUID(), ...this.#values(record)];
             await client.query(`INSERT INTO ${this.#namespace(this.#layout._table)} (${columns.map(quote).join(",")}) VALUES (${values.map((_, i) => `$${i + 1}`).join(",")})`, values);
+            if (this.#tracked()) await captureChanges(client,this.#namespace,[{_entity:this.#identity._logical_entity_id,_after:record}]);
             return record;
         });
     }
@@ -321,11 +324,15 @@ export class PostgreSQLEntityProvider implements EntityProvider {
         const prepared = await prepareRecord(this.#layout, updates, {});
         return this.#operation(true, async client => {
             const rows = (await client.query(`SELECT ${recordSelect(this.#layout)} FROM ${this.#namespace(this.#layout._table)}${where._sql}${orderSQL(this.#layout, { _sort: { _sort_by: "_id" } })} FOR UPDATE`, where._values)).rows;
+            const changes = [];
             for (const row of rows) {
-                const next = await prepareRecord(this.#layout, prepared, decodeRecord(this.#layout, row));
+                const old=decodeRecord(this.#layout,row);
+                const next = await prepareRecord(this.#layout, prepared, old);
+                if (this.#tracked()) changes.push({_entity:this.#identity._logical_entity_id,_before:old,_after:next});
                 const values = this.#values(next);
                 await client.query(`UPDATE ${this.#namespace(this.#layout._table)} SET ${this.#columns().map((c, i) => `${quote(c)}=$${i + 1}`).join(",")} WHERE ${quote(this.#layout._row_key)}=$${values.length + 1}`, [...values, row[this.#layout._row_key]]);
             }
+            if (changes.length) await captureChanges(client,this.#namespace,changes);
             return { _updated: rows.length };
         });
     }
@@ -334,8 +341,11 @@ export class PostgreSQLEntityProvider implements EntityProvider {
         if (!filter || !Object.keys(filter).length) throw pgError("QUERY_UNSUPPORTED");
         const where = whereSQL(this.#layout, filter);
         return this.#operation(true, async client => {
-            const rows = (await client.query(`SELECT ${quote(this.#layout._row_key)} FROM ${this.#namespace(this.#layout._table)}${where._sql}${orderSQL(this.#layout, { _sort: { _sort_by: "_id" } })} FOR UPDATE`, where._values)).rows;
+            const rows = (await client.query(`SELECT ${this.#tracked()?recordSelect(this.#layout):quote(this.#layout._row_key)} FROM ${this.#namespace(this.#layout._table)}${where._sql}${orderSQL(this.#layout, { _sort: { _sort_by: "_id" } })} FOR UPDATE`, where._values)).rows;
             for (const row of rows) await client.query(`DELETE FROM ${this.#namespace(this.#layout._table)} WHERE ${quote(this.#layout._row_key)}=$1`, [row[this.#layout._row_key]]);
+            if (this.#tracked()) await captureChanges(client,this.#namespace,rows.map(row=>({
+                _entity:this.#identity._logical_entity_id,_before:decodeRecord(this.#layout,row)
+            })));
             return { _deleted: rows.length };
         });
     }

@@ -7,19 +7,19 @@ type SQL = Pick<Client, "query">;
 export const RECOVERY_TABLES = ["ep_store_instance", "ep_restore_admission"] as const;
 export const RECOVERY_FUNCTIONS = ["ep_instance_guard", "ep_admission_guard"] as const;
 export const uuid = (s: unknown): s is string => typeof s === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(s);
-export function recoveryDDL(schema: string): string[] {
+export function recoveryDDL(schema: string, successor=false): string[] {
     const ns = (n: string) => pgNamespace(schema, n);
     return [
         `CREATE TABLE ${ns("ep_store_instance")} (singleton boolean PRIMARY KEY CHECK(singleton),store_id text NOT NULL,incarnation uuid NOT NULL,lifecycle text NOT NULL CHECK(lifecycle IN ('active','quarantined','admitted','retired')),origin text CHECK(origin IS NULL OR json_typeof(origin::json)='object'),CHECK((lifecycle='active' AND origin IS NULL) OR (lifecycle IN ('quarantined','admitted') AND origin IS NOT NULL) OR lifecycle='retired'))`,
         `CREATE TABLE ${ns("ep_restore_admission")} (singleton boolean PRIMARY KEY CHECK(singleton),store_id text NOT NULL,source_incarnation uuid NOT NULL,source_anchor text CHECK(source_anchor IS NULL OR json_typeof(source_anchor::json)='object'),retirement_epoch bigint CHECK(retirement_epoch>0),selected_target text CHECK(selected_target IS NULL OR json_typeof(selected_target::json)='object'),selection_provenance text CHECK(selection_provenance IS NULL OR json_typeof(selection_provenance::json)='object'),CHECK((source_anchor IS NULL)=(retirement_epoch IS NULL)),CHECK((selected_target IS NULL)=(selection_provenance IS NULL)),CHECK(selected_target IS NULL OR source_anchor IS NOT NULL))`,
-        `CREATE FUNCTION ${ns("ep_instance_guard")}() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog AS $guard$
+        `CREATE ${successor?"OR REPLACE ":""}FUNCTION ${ns("ep_instance_guard")}() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog AS $guard$
 BEGIN
  IF TG_OP IN ('DELETE','TRUNCATE') THEN RAISE EXCEPTION USING ERRCODE='P0001',MESSAGE='E_ENTITY_POSTGRESQL_RECOVERY_IMMUTABLE'; END IF;
  IF TG_OP='UPDATE' THEN
-  IF current_setting('xpell.empty_restore',true)='v4' AND NEW.lifecycle='quarantined' AND OLD.lifecycle='active' AND OLD.origin IS NULL
+  IF current_setting('xpell.empty_restore',true)='v4' AND NEW.lifecycle='quarantined' AND ${successor?"OLD.lifecycle IN ('active','admitted')":"OLD.lifecycle='active' AND OLD.origin IS NULL"}
    AND NEW.origin IS NOT NULL AND NEW.store_id=OLD.store_id AND NEW.singleton=OLD.singleton AND NEW.incarnation<>OLD.incarnation THEN RETURN NEW; END IF;
   IF NEW.singleton IS DISTINCT FROM OLD.singleton OR NEW.store_id IS DISTINCT FROM OLD.store_id OR NEW.incarnation IS DISTINCT FROM OLD.incarnation OR NEW.origin IS DISTINCT FROM OLD.origin
-   OR NOT ((OLD.lifecycle='active' AND NEW.lifecycle='retired') OR (OLD.lifecycle='quarantined' AND NEW.lifecycle='admitted') OR NEW.lifecycle=OLD.lifecycle) THEN
+   OR NOT ((${successor?"OLD.lifecycle IN ('active','admitted')":"OLD.lifecycle='active'"} AND NEW.lifecycle='retired') OR (OLD.lifecycle='quarantined' AND NEW.lifecycle='admitted') OR NEW.lifecycle=OLD.lifecycle) THEN
    RAISE EXCEPTION USING ERRCODE='P0001',MESSAGE='E_ENTITY_POSTGRESQL_RECOVERY_IMMUTABLE'; END IF;
  END IF; RETURN NEW;
 END $guard$`,
@@ -45,8 +45,9 @@ export async function recoveryDescription(client: SQL, schema: string) {
     return "recovery-v1:" + digest(canonicalJSON(await catalogFingerprints(client, schema, RECOVERY_TABLES)));
 }
 export async function verifyRecoveryStructure(client: SQL, schema: string) {
-    const rows = (await client.query(`SELECT checksum,description FROM ${pgNamespace(schema,"ep_migrations")} WHERE version=4`)).rows;
-    if (rows.length !== 1 || rows[0].checksum !== recoveryChecksum || rows[0].description !== await recoveryDescription(client, schema)) throw pgError("SCHEMA_MISMATCH");
+    const rows = (await client.query(`SELECT version,checksum,description FROM ${pgNamespace(schema,"ep_migrations")} WHERE version IN (4,5) ORDER BY version`)).rows;
+    const expected=rows[1] ? JSON.parse(rows[1].description).recovery : rows[0]?.description;
+    if (rows[0]?.version!==4 || rows[0].checksum !== recoveryChecksum || expected !== await recoveryDescription(client, schema)) throw pgError("SCHEMA_MISMATCH");
     const acl=(await client.query(`SELECT pg_has_role(current_user,c.relowner,'MEMBER') AS owner,
         has_table_privilege(current_user,c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER,REFERENCES') OR
         has_any_column_privilege(current_user,c.oid,'INSERT,UPDATE,REFERENCES') AS writable

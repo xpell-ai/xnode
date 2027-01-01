@@ -9,7 +9,7 @@ import type { NativePostgreSQLOwner, PostgreSQLOwnerOptions, OwnerRegistration }
 
 export type PostgreSQLConnectionOptions = {
     _connection_string_env: string; _database: string; _schema: string; _expected_store_id: string;
-    _expected_inventory_sha256: string; _expected_schema_version?: 1 | 2 | 3 | 4;
+    _expected_inventory_sha256: string; _expected_schema_version?: 1 | 2 | 3 | 4 | 5;
     _tls: {
         _mode: "verify" | "isolated-loopback"; _ca_file?: string;
         /** Original pinned public certificate bytes, used only to verify existing v4 recovery evidence. */
@@ -50,6 +50,7 @@ function limitsFor(c: PostgreSQLConnectionOptions): Limits {
 
 /** Internal only. Native maintenance APIs use the same strict connection parser. */
 export function poolConfiguration(c: PostgreSQLConnectionOptions): PoolConfig {
+    if (c._expected_schema_version===5 && c._tls?._mode!=="isolated-loopback") throw pgError("CONFIG");
     allowedProperties(c, ["_connection_string_env", "_database", "_schema", "_expected_store_id", "_expected_inventory_sha256", "_expected_schema_version", "_tls", "_pool", "_timeouts"]);
     allowedProperties(c._tls, ["_mode", "_ca_file", "_previous_ca_file"]);
     if (c._tls._ca_file !== undefined && typeof c._tls._ca_file !== "string") throw pgError("CONFIG");
@@ -58,7 +59,7 @@ export function poolConfiguration(c: PostgreSQLConnectionOptions): PoolConfig {
     for (const options of [c._pool, c._timeouts]) for (const v of Object.values(options ?? {})) if (v !== undefined && (typeof v !== "number" || !Number.isFinite(v))) throw pgError("CONFIG");
     safeIdentifier(c._database); safeIdentifier(c._schema);
     if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(c._expected_store_id) || !/^[a-f0-9]{64}$/.test(c._expected_inventory_sha256)
-        || ![1, 2, 3, 4].includes(c._expected_schema_version ?? 1) || !/^[A-Z][A-Z0-9_]*$/.test(c._connection_string_env)) throw pgError("CONFIG");
+        || ![1, 2, 3, 4, 5].includes(c._expected_schema_version ?? 1) || !/^[A-Z][A-Z0-9_]*$/.test(c._connection_string_env)) throw pgError("CONFIG");
     const secret = process.env[c._connection_string_env];
     if (!secret) throw pgError("CONFIG");
     let url: URL;

@@ -1,6 +1,7 @@
 import { recoveryState, verifyQuarantineRoles } from "./PostgreSQLRecovery.js";
 import { verifyPostgreSQLTargetAdmission, type PostgreSQLSourceAuthority } from "./PostgreSQLSourceRetirement.js";
 import { createHash, randomUUID } from "node:crypto";
+import { checkTrackingLayout } from "./PostgreSQLChanges.js";
 import { Client } from "pg";
 import type { EntityPhysicalIdentity } from "./EntityProvider.js";
 import { localUnitError, type EntityLocalUnitOwnerContext, type EntityLocalUnitOwnership } from "./EntityLocalUnit.js";
@@ -44,6 +45,7 @@ async function verifyReadiness(client: Client, host: OwnerHost, policy: Readonly
     await registration.verify();
     await host._verify_runtime();
     const c = host._connection, runtime = decodeURIComponent(new URL(host._runtime_connection_string).username);
+    if(c._expected_schema_version===5) await checkTrackingLayout(client,c._schema,runtime,readOnly);
     const expected = host._identities.map(identity => {
         const mask = policy.get(identity._physical_identity);
         if (!mask || mask._entity !== identity._logical_entity_id) throw pgError("PLACEMENT");
@@ -106,6 +108,14 @@ export class NativePostgreSQLOwner {
     #closing?: Promise<void>;
     #key: bigint;
     #sessionClosed = false;
+    #predecessor?:PostgreSQLSourceAuthority;
+    async verifyPredecessor() {
+        this.assertOwned();
+        if(this.#predecessor) await verifyPostgreSQLTargetAdmission({
+            _connection:this.#host._connection,_source_authority:this.#predecessor
+        });
+        this.assertOwned();
+    }
     #jobs = new Set<Promise<unknown>>();
     #endpoint: readonly string[];
 
@@ -128,7 +138,7 @@ export class NativePostgreSQLOwner {
     }
 
     static async acquire(host: OwnerHost, options: PostgreSQLOwnerOptions): Promise<NativePostgreSQLOwner> {
-        if (host._is_closed() || ![3,4].includes(host._connection._expected_schema_version??1) ||
+        if (host._is_closed() || ![3,4,5].includes(host._connection._expected_schema_version??1) ||
             !/^[A-Z][A-Z0-9_]*$/.test(options._owner_connection_string_env)) throw denied();
         const original = poolConfiguration(host._connection);
         if (original.connectionString !== host._runtime_connection_string) throw pgError("CONFIG_CONFLICT");
@@ -176,7 +186,7 @@ export class NativePostgreSQLOwner {
             const migrations = (await client.query(`SELECT version,checksum FROM ${ns("ep_migrations")} ORDER BY version`)).rows;
             if (migrations.length !== config._expected_schema_version || migrations.some((m, i) => m.version !== i + 1 || m.checksum !== MIGRATION_CHECKSUMS[i + 1])) throw pgError("MIGRATION_MISMATCH");
             let incarnation:string|undefined,readOnly=false;
-            if(config._expected_schema_version===4) {
+            if(config._expected_schema_version===4 || config._expected_schema_version===5) {
                 const state=await recoveryState(client,config._schema,config._expected_store_id);incarnation=state.instance.incarnation;
                 if(state.instance.lifecycle==="quarantined") {
                     if(options._restore_verification_only!==true||[...policy.values()].some(p=>p._unit_write||p._ordinary_write))throw denied();
@@ -213,7 +223,10 @@ export class NativePostgreSQLOwner {
             if (failed || host._is_closed()) throw denied();
             submitted = true; await client.query("COMMIT");
             if (failed || host._is_closed()) throw denied();
-            return new NativePostgreSQLOwner(client, host, policy, key, owner, epoch, [a.hostname,a.port || "5432",a.pathname],incarnation,readOnly);
+            const acquired=new NativePostgreSQLOwner(client, host, policy, key, owner, epoch, [a.hostname,a.port || "5432",a.pathname],incarnation,readOnly);
+            if(config._expected_schema_version===5 && options._restore_source)
+                acquired.#predecessor=structuredClone(options._restore_source);
+            return acquired;
         } catch (error) {
             if (!submitted) { try { await client.query("ROLLBACK"); } catch {} }
             await client.end().catch(() => {});

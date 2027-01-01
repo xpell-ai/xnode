@@ -1,3 +1,4 @@
+import { captureChanges } from "./PostgreSQLChanges.js";
 import { randomUUID } from "node:crypto";
 import bcrypt from "bcryptjs";
 import type { PoolClient } from "pg";
@@ -130,6 +131,12 @@ export async function executePostgreSQLUnit(client: PoolClient, entities: Readon
         records.push({ _entity: op._entity, _record: record });
         changed.push({ _entity: op._entity, _record: record, _event: op._create ? "xdb:create" : "xdb:update" });
         o._fault?.(`after_write_${++count}`);
+    }
+    if (store._schema_version === 5) {
+        await captureChanges(client, first._namespace, records.flatMap((r,i) => values[i] ? [{
+            _entity: entities.get(r._entity)!._layout._definition._id,
+            _before: rows[i]._record ?? undefined, _after: r._record ?? undefined
+        }] : []));
     }
     if (Buffer.byteLength(localUnitCanonical(records)) > o._limits._bytes) throw localUnitError();
     // Final database checks precede the synchronous native COMMIT guard.

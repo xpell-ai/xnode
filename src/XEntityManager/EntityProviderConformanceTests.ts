@@ -498,6 +498,12 @@ async function runMongoNormalizationUnitCoverage() {
             _modified: 1
         })
     };
+    // This normalization-only double represents an initialized, non-atomic store.
+    // Native admission/concurrency is qualified separately on a real replica set.
+    (provider as any)._connection = {
+        readyState: 1,
+        db: { collection: () => ({ findOne: async () => null }) }
+    };
 
     const result =
         await provider.update(

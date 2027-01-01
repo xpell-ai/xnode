@@ -17,7 +17,7 @@ export async function catalogFingerprints(client: Pick<Client, "query">, schema:
           SELECT c.oid, t.pos, c.relkind, c.relpersistence,
             NOT EXISTS (SELECT 1 FROM pg_index i JOIN pg_class ic ON ic.oid=i.indexrelid WHERE i.indrelid=c.oid
               AND (NOT i.indisvalid OR NOT i.indisready OR NOT i.indislive OR ic.relkind<>'i' OR ic.relpersistence<>'p')) AS indexes_ready,
-            NOT EXISTS (SELECT 1 FROM pg_trigger g WHERE g.tgrelid=c.oid AND NOT g.tgisinternal AND g.tgenabled<>'O') AS triggers_enabled
+            NOT EXISTS (SELECT 1 FROM pg_trigger g WHERE g.tgrelid=c.oid AND g.tgenabled<>'O') AS triggers_enabled
           FROM (VALUES ${inputs}) t(name,pos) LEFT JOIN pg_class c ON c.oid=to_regclass(t.name)
         )
         SELECT r.pos, CASE WHEN NOT EXISTS (

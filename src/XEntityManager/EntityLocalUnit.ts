@@ -9,17 +9,18 @@ declare const ownerContextBrand: unique symbol;
 export type EntityLocalUnitOwnerContext = Readonly<{ [ownerContextBrand]: true }>;
 export type EntityLocalUnitStoreIdentity = Readonly<
     { _kind: "postgresql-store-v1"; _id: string; _schema_version: number; _inventory_sha256: string } |
+    { _kind: "mongo-store-v1"; _id: string; _schema_version: number; _inventory_sha256: string } |
     { _kind: "sqlite-binding-v1"; _id: string; _lifetime: "bound-handle" }
 >;
 export type EntityLocalUnitOwnership = Readonly<{ _mode: "unfenced" } |
     { _mode: "epoch-v1"; _owner_id: string; _epoch: string }>;
 export type EntityLocalUnitDurability = Readonly<{
     _contract: EntityLocalUnitDurabilityContract; _version: 1;
-    _backend: "postgresql" | "sqlite"; _store_identity: EntityLocalUnitStoreIdentity;
+    _backend: "postgresql" | "sqlite" | "mongo"; _store_identity: EntityLocalUnitStoreIdentity;
     _scope: Readonly<{ _app_id: string; _env: string }>; _schema_sha256: string;
     _capacity: EntityLocalUnitCapacity; _hash_policy: EntityLocalUnitHashPolicy | null;
     _semantics: "serializable-exact-record-v1";
-    _durability_profile: "postgresql-local-durable-v1" | "sqlite-wal-full-v1";
+    _durability_profile: "postgresql-local-durable-v1" | "sqlite-wal-full-v1" | "mongo-majority-journaled-v1";
     _ownership: EntityLocalUnitOwnership;
 }>;
 export type EntityLocalUnitDurabilityAttestation = EntityLocalUnitDurability & Readonly<{
